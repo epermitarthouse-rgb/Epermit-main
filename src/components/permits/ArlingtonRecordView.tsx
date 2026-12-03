@@ -68,6 +68,28 @@ function isRelated(group: Row): boolean {
   return /related records/i.test(groupTitle(group));
 }
 
+/** The capture sometimes stores the ePlan project-info form in a Related Records row. */
+function isProjectInfoDump(value: string): boolean {
+  return value.length > 160 || /projec\s*info|is the work in a residential|\bCNT_\d|\bqty_dflu/i.test(value);
+}
+
+function relatedConfirmedEmpty(groups: Row[]): boolean {
+  return groups.some((group) => isRelated(group) && group.confirmedEmpty === true);
+}
+
+function relatedRecordRows(group: Row): Row[] {
+  const rows = Array.isArray(group.rows) ? (group.rows as Row[]) : [];
+  return rows.filter((row) => {
+    const permitNumber = str(row.permitNumber).trim();
+    const recordType = str(row.recordType).trim();
+    const moduleName = str(row.module).trim();
+    const status = str(row.statusRaw).trim();
+    const date = str(row.dateRaw).trim();
+    if (!permitNumber || permitNumber.length > 40) return false;
+    return ![permitNumber, recordType, moduleName, status, date].some(isProjectInfoDump);
+  });
+}
+
 function isProjectInfo(group: Row): boolean {
   return /project information/i.test(groupTitle(group));
 }
@@ -164,7 +186,7 @@ export function ArlingtonRecordView({
   const header = headerOf(d.snapshots);
   const groups = infoGroups(d.snapshots);
   const detailGroups = groups.filter((group) => !isRelated(group) && !isProjectInfo(group) && !isPayment(group));
-  const related = groups.filter(isRelated);
+  const relatedRows = groups.filter(isRelated).flatMap(relatedRecordRows);
   const projectInfo = groups.filter(isProjectInfo);
   const payments = groups.filter(isPayment);
   const workflows = currentRows(d.workflows);
@@ -284,7 +306,7 @@ export function ArlingtonRecordView({
                 </div>
               </details>
             ))}
-            {!stages.length && !extraStages.length ? <p className="px-3 py-3 text-sm text-muted-foreground">The portal listed no processing-status stages.</p> : null}
+            {!stages.length && !extraStages.length ? <p className="px-3 py-3 text-sm text-muted-foreground">{section("workflows")?.status === "ok" && Number(section("workflows")?.item_count) === 0 ? "The portal listed no processing-status stages." : "Processing status was not captured."}</p> : null}
           </div>
         </section>
       ) : null}
@@ -293,33 +315,32 @@ export function ArlingtonRecordView({
         <section className="border bg-card">
           <Bar>Related Records</Bar>
           <div className="px-3 py-3">
-            {related.length ? related.map((group) => {
-              const rows = Array.isArray(group.rows) ? (group.rows as Row[]) : [];
-              return rows.length ? (
-                <table key={groupTitle(group)} className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b text-left text-xs text-muted-foreground">
-                      <th className="py-1 pr-3">Permit</th>
-                      <th className="py-1 pr-3">Type</th>
-                      <th className="py-1 pr-3">Module</th>
-                      <th className="py-1 pr-3">Status</th>
-                      <th className="py-1">Date</th>
+            {relatedRows.length ? (
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b text-left text-xs text-muted-foreground">
+                    <th className="py-1 pr-3">Permit</th>
+                    <th className="py-1 pr-3">Type</th>
+                    <th className="py-1 pr-3">Module</th>
+                    <th className="py-1 pr-3">Status</th>
+                    <th className="py-1">Date</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {relatedRows.map((row) => (
+                    <tr key={[str(row.permitNumber), str(row.recordType), str(row.module), str(row.dateRaw)].join("|")} className="border-b">
+                      <td className="py-1 pr-3">{str(row.permitNumber)}</td>
+                      <td className="py-1 pr-3">{str(row.recordType) || "—"}</td>
+                      <td className="py-1 pr-3">{str(row.module) || "—"}</td>
+                      <td className="py-1 pr-3">{str(row.statusRaw) || "—"}</td>
+                      <td className="py-1">{str(row.dateRaw) || "—"}</td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((row) => (
-                      <tr key={str(row.permitNumber)} className="border-b">
-                        <td className="py-1 pr-3">{str(row.permitNumber) || "—"}</td>
-                        <td className="py-1 pr-3">{str(row.recordType) || "—"}</td>
-                        <td className="py-1 pr-3">{str(row.module) || "—"}</td>
-                        <td className="py-1 pr-3">{str(row.statusRaw) || "—"}</td>
-                        <td className="py-1">{str(row.dateRaw) || "—"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : <p key={groupTitle(group)} className="text-sm text-muted-foreground">The portal listed no related records.</p>;
-            }) : <p className="text-sm text-muted-foreground">The portal listed no related records.</p>}
+                  ))}
+                </tbody>
+              </table>
+            ) : relatedConfirmedEmpty(groups)
+              ? <p className="text-sm text-muted-foreground">The portal listed no related records.</p>
+              : <p className="text-sm text-muted-foreground">Related records were not confirmed on this capture.</p>}
           </div>
         </section>
       ) : null}
@@ -343,7 +364,7 @@ export function ArlingtonRecordView({
                 {" "}{str(row.name)}
                 {accelaDate(row.started_at) ? ` on ${accelaDate(row.started_at)}` : ""}
               </p>
-            )) : <p className="text-sm text-muted-foreground">The portal listed no inspections.</p>}
+            )) : <p className="text-sm text-muted-foreground">No inspections were captured.</p>}
           </div>
         </section>
       ) : null}

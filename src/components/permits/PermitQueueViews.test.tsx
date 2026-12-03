@@ -140,7 +140,10 @@ describe("Permit Queue detail", () => {
         { id: "s1", section: "status", source_kind: "html", captured_at: "2026-11-11T03:40:00Z", payload: { header: { statusRaw: "Finaled", expirationRaw: "05/03/2027", reviewType: "116", module: "Building" } } },
         { id: "s2", section: "info", source_kind: "html", captured_at: "2026-11-11T03:40:00Z", payload: { groups: [
           { title: "Record Details", fields: [{ label: "Address", value: "4300 WILSON BLVD 220" }] },
-          { title: "Related Records", rows: [{ permitNumber: "COFO26-00417", module: "Zoning", statusRaw: "Finaled" }] },
+          { title: "Related Records", rows: [
+            { permitNumber: "COFO26-00417", recordType: "Certificate of Occupancy", module: "Zoning", statusRaw: "Finaled", dateRaw: "05/03/2026" },
+            { permitNumber: "CEPL21-00073", recordType: "ProjecInformatio Is the work in a residential building that is 3 stories CNT_1 qty_dflu CEPL21-00073" },
+          ] },
           { title: "Project Information", fields: [{ label: "ePlan Status", value: "Permit Issued" }] },
         ] } },
       ],
@@ -172,9 +175,46 @@ describe("Permit Queue detail", () => {
     assert.match(info, /4300 WILSON BLVD 220/);
     const related = render(createElement(ArlingtonRecordView, { detail: arlington, isAdmin: false, panel: "related_records" }));
     assert.match(related, /COFO26-00417/);
+    assert.match(related, /Certificate of Occupancy/);
+    assert.match(related, />Module</);
+    assert.match(related, />Status</);
+    assert.match(related, />Date</);
+    assert.match(related, /05\/03\/2026/);
+    assert.doesNotMatch(related, /ProjecInformatio/);
+    assert.doesNotMatch(related, /CEPL21-00073/);
+    assert.doesNotMatch(related, /ePlan Status/);
+    const blobOnly = detail({
+      ...arlington,
+      snapshots: arlington.snapshots.map((snap) => snap.section === "info" ? {
+        ...snap,
+        payload: { groups: [
+          { title: "Related Records", rows: [{ permitNumber: "CEPL21-00073", recordType: "ProjecInformatio Is the work in a residential building that is 3 stories CNT_1 qty_dflu" }] },
+          { title: "Project Information", fields: [{ label: "ePlan Status", value: "Permit Issued" }] },
+        ] },
+      } : snap),
+    });
+    const emptyRelated = render(createElement(ArlingtonRecordView, { detail: blobOnly, isAdmin: false, panel: "related_records" }));
+    assert.match(emptyRelated, /Related records were not confirmed on this capture/);
+    assert.doesNotMatch(emptyRelated, /The portal listed no related records/);
+    assert.doesNotMatch(emptyRelated, /ProjecInformatio/);
+    assert.doesNotMatch(emptyRelated, /CEPL21-00073/);
+    const confirmedNone = detail({
+      ...arlington,
+      snapshots: arlington.snapshots.map((snap) => snap.section === "info" ? {
+        ...snap,
+        payload: { groups: [{ title: "Related Records", rows: [], confirmedEmpty: true }] },
+      } : snap),
+    });
+    const confirmedRelated = render(createElement(ArlingtonRecordView, { detail: confirmedNone, isAdmin: false, panel: "related_records" }));
+    assert.match(confirmedRelated, /The portal listed no related records/);
+    const blobPlan = render(createElement(ArlingtonRecordView, { detail: blobOnly, isAdmin: false, panel: "plan_review" }));
+    assert.match(blobPlan, /ePlan Status/);
+    assert.match(blobPlan, /Permit Issued/);
+    assert.doesNotMatch(blobPlan, /ProjecInformatio/);
     const plan = render(createElement(PermitQueueDetailView, { detail: arlington, isAdmin: false, defaultTab: "reviews" }));
     assert.match(plan, /ePlan Status/);
     assert.match(plan, /Permit Issued/);
+    assert.doesNotMatch(plan, /ProjecInformatio/);
     assert.match(plan, /Approved Documents/);
     assert.match(plan, /Supporting Documents/);
     assert.match(plan, /Review Results &amp; Mark-ups/);
