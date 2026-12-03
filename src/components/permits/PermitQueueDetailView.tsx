@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ArlingtonRecordView } from "@/components/permits/ArlingtonRecordView";
 import { AlertBanner, PageHeader, Panel, StatCard, StatusPill } from "@/components/design/ProductPrimitives";
 import { FreshnessPill, HistoryView, formatTimestamp } from "@/components/permits/PermitRepositoryViews";
 import {
@@ -70,8 +71,23 @@ export function PermitQueueDetailView({
   busyDocumentId,
   reportsActions,
 }: PermitQueueDetailViewProps) {
+  if (str(d.permit.adapter_key) === "arlington-accela") {
+    return (
+      <ArlingtonRecordView
+        detail={d}
+        isAdmin={isAdmin}
+        defaultTab={defaultTab}
+        actions={actions}
+        linksPanel={linksPanel}
+        analysisSummary={analysisSummary}
+        analysisDiagnostics={analysisDiagnostics}
+        onViewDocument={onViewDocument}
+        busyDocumentId={busyDocumentId}
+        reportsActions={reportsActions}
+      />
+    );
+  }
   const p = d.permit;
-  const arlington = str(p.adapter_key) === "arlington-accela";
   const tabLabel = (t: PermitQueueTab) => queueTabLabel(p.adapter_key, t);
   const states = sectionStateMap(d.sections);
   const state = (s: PermitSection) => states.get(s) ?? null;
@@ -151,8 +167,8 @@ export function PermitQueueDetailView({
             <Panel title={tabLabel(t)} action={tabPill(t)}>
               {t === "tasks" ? (
                 <div className="space-y-6">
-                  <TasksSectionView tasks={d.tasks} state={state("tasks")} grouped={arlington} />
-                  <WorkflowsSectionView workflows={d.workflows} state={state("workflows")} snapshots={d.snapshots} part="workflows" heading={arlington ? "Stages" : undefined} />
+                  <TasksSectionView tasks={d.tasks} state={state("tasks")} />
+                  <WorkflowsSectionView workflows={d.workflows} state={state("workflows")} snapshots={d.snapshots} part="workflows" />
                 </div>
               ) : null}
               {t === "files" ? (

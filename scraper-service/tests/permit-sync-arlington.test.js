@@ -1,5 +1,7 @@
 "use strict";
 
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
@@ -765,4 +767,18 @@ test("Arlington cooldown refuses a browser and a saved catalog skips a new listi
   assert.equal(found.reused, true);
   assert.equal(found.records[0].portal_record_id, "26REC-00000-009BF|Building");
   await session.close();
+});
+
+test("progress accepts an Arlington record id and still rejects a bare pipe", () => {
+  const sql = fs.readFileSync(path.join(__dirname, "../../supabase/migrations/20261203091000_permit_sync_progress_arlington_record_id.sql"), "utf8");
+  const pattern = sql.match(/v_id !~ '([^']+)'/);
+  assert.ok(pattern, "progress id check is present");
+  const id = new RegExp(pattern[1]);
+  assert.equal(id.test("11854"), true);
+  assert.equal(id.test("26REC-00000-009BF|Building"), true);
+  assert.equal(id.test("24REC-00000-00BRJ|Zoning"), true);
+  assert.equal(id.test("26REC-00000-009BF|"), false);
+  assert.equal(id.test("|Building"), false);
+  assert.equal(id.test("26REC-00000-009BF|Building|extra"), false);
+  assert.doesNotMatch(sql, /_permit_sync_validate_options/);
 });
