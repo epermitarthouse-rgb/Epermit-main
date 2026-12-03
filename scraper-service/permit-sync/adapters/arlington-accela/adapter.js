@@ -9,6 +9,7 @@
  */
 
 const n = require("./normalize");
+const { isProjectInfoDump, parseProjectInformation } = require("./parse");
 const { discoveryFromCheckpoint } = require("./resume");
 const { PortalChangedError } = require("../../core/errors");
 
@@ -102,30 +103,54 @@ function createArlingtonAdapter({ transport, catalog = null }) {
     if (Array.isArray(part.info)) {
       const groups = [{ title: "Record Details", fields: part.info }];
       const infoErrors = [];
-      const projectFields = part.projectInfo ? n.projectInfoFields(part.projectInfo.fields || []) : [];
-      const mapped = n.infoFields(part.info.concat(projectFields));
+      let projectFields = part.projectInfo ? n.projectInfoFields(part.projectInfo.fields || []) : [];
+      let mapped = n.infoFields(part.info.concat(projectFields));
       let infoStatus = mapped.address ? "ok" : "partial";
       if (!mapped.address) infoErrors.push("work location was not read");
       if (part.related) {
         const self = String((record && record.portal_record_id) || "");
         const selfNumber = String((record && (record.permit_number || (record.fields && record.fields.permit_number))) || "");
-        const rows = (Array.isArray(part.related.rows) ? part.related.rows : []).filter((row) => {
-          if (!row) return false;
-          if (selfNumber && row.permitNumber === selfNumber) return false;
-          if (!row.cap1 || !row.cap3) return true;
-          return `${row.cap1}-${row.cap2}-${row.cap3}|${row.module || ""}` !== self;
-        });
-        groups.push({ title: "Related Records", rows });
-        if (part.related.read === false) {
+        const recovered = [];
+        const rows = [];
+        for (const row of (Array.isArray(part.related.rows) ? part.related.rows : [])) {
+          if (!row) continue;
+          if (selfNumber && row.permitNumber === selfNumber) continue;
+          const selfCap = row.cap1 && row.cap3 && `${row.cap1}-${row.cap2}-${row.cap3}|${row.module || ""}` === self;
+          if (selfCap) continue;
+          if (isProjectInfoDump(row.recordType) || isProjectInfoDump(row.permitNumber)) {
+            if (isProjectInfoDump(row.recordType)) recovered.push(...parseProjectInformation(row.recordType));
+            if (row.cap1 && row.cap3 && row.permitNumber && !isProjectInfoDump(row.permitNumber)) {
+              rows.push({ ...row, recordType: null });
+            }
+            continue;
+          }
+          rows.push(row);
+        }
+        const confirmedEmpty = part.related.confirmedEmpty === true && rows.length === 0;
+        groups.push({ title: "Related Records", rows, confirmedEmpty });
+        if (part.related.read === false || (!confirmedEmpty && rows.length === 0 && part.related.confirmedEmpty !== true)) {
           infoStatus = "partial";
-          infoErrors.push(part.related.error || "related records were not opened");
+          infoErrors.push(part.related.error || (part.related.read === false ? "related records were not opened" : "related records were not confirmed"));
+        }
+        for (const field of n.projectInfoFields(recovered)) {
+          if (!projectFields.some((have) => have.label === field.label)) projectFields.push(field);
         }
       }
-      if (part.projectInfo && part.projectInfo.read !== false && projectFields.length) {
+      if (projectFields.length) {
         groups.push({ title: "Project Information", fields: projectFields });
       } else if (part.projectInfo && part.projectInfo.read === false) {
         infoStatus = "partial";
         infoErrors.push(part.projectInfo.error || "project information was not opened");
+      }
+      mapped = n.infoFields(part.info.concat(projectFields));
+      if (mapped.address) {
+        const nextErrors = infoErrors.filter((item) => item !== "work location was not read");
+        infoErrors.length = 0;
+        infoErrors.push(...nextErrors);
+        if (!infoErrors.length) infoStatus = "ok";
+      } else if (!infoErrors.includes("work location was not read")) {
+        infoStatus = "partial";
+        infoErrors.push("work location was not read");
       }
       sections.info = {
         status: infoStatus,

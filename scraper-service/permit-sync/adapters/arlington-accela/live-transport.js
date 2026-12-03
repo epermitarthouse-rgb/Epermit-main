@@ -9,13 +9,13 @@
 
 const {
   parseMyRecords, parseRecordHeader, parseInfoFields, parseProjectInformation, parseProcessingStatus, parseReviewComments,
-  parseEplanDocuments, parseAccelaAttachments, parseRelatedRecords, parseInspections, inspectionExpected, eplanPageState,
+  parseEplanDocuments, parseAccelaAttachments, parseRelatedRecords, relatedRecordsConfirmedEmpty, projectInfoFromRelatedDump, parseInspections, inspectionExpected, eplanPageState,
 } = require("./parse");
 const { parsePortalRecordId } = require("./normalize");
 const { decideRequest } = require("./guard");
 const { downloadEplanDocument } = require("./download");
 const { streamHttpToFile } = require("./stream");
-const { classifyPortalBody, isLoginPage, attachmentPostUrl } = require("./content");
+const { classifyPortalBody, isLoginPage, attachmentPostUrl, attachmentListState, attachmentFrameAccepted } = require("./content");
 const fs = require("node:fs");
 const { AuthError, PortalChangedError, RateLimitedError, SafetyViolationError, SessionEndedError } = require("../../core/errors");
 const { challengeText, createAdaptivePace, limitFromStatus } = require("./pace");
@@ -458,6 +458,32 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     return html || page.content();
   }
 
+  async function relatedMarkup() {
+    const html = await page.evaluate(() => {
+      const norm = (el) => (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      const visible = (el) => {
+        if (!el || el.offsetParent === null) return false;
+        const box = el.getBoundingClientRect();
+        return box.width > 20 && box.height > 10;
+      };
+      const heading = [...document.querySelectorAll("a, span, div, td, h2, h3, legend")].find((el) => norm(el) === "Related Records" && visible(el));
+      let root = heading ? heading.parentElement : null;
+      while (root && root !== document.body) {
+        const text = root.innerText || "";
+        if (text.length > 40000) break;
+        if (/Record Number/i.test(text) || /no related records|no records found/i.test(text)) return root.innerHTML;
+        root = root.parentElement;
+      }
+      const tables = [...document.querySelectorAll("table")].filter((table) => {
+        const text = table.innerText || "";
+        return visible(table) && /Record Number/i.test(text) && text.length < 40000;
+      });
+      tables.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
+      return tables[0] ? tables[0].outerHTML : "";
+    }).catch(() => "");
+    return html || "";
+  }
+
   async function expandWorkflow() {
     let skipped = false;
     for (let i = 0; i < 80; i += 1) {
@@ -825,9 +851,12 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
 
     await expandRecordInfo();
     const relatedOpen = await clickNamed("Related Records");
-    const related = relatedOpen
-      ? { read: true, rows: parseRelatedRecords(await page.content()) }
-      : { read: false, rows: [], error: "related records were not opened" };
+    const relatedHtml = relatedOpen ? await relatedMarkup() : "";
+    const relatedRows = relatedHtml ? parseRelatedRecords(relatedHtml) : [];
+    const related = relatedOpen && relatedHtml
+      ? { read: true, rows: relatedRows, confirmedEmpty: relatedRows.length === 0 && relatedRecordsConfirmedEmpty(relatedHtml) }
+      : { read: false, rows: [], confirmedEmpty: false, error: relatedOpen ? "related records panel was not read" : "related records were not opened" };
+    const relatedProjectFields = relatedHtml ? projectInfoFromRelatedDump(relatedHtml) : [];
     await expandRecordInfo();
     const inspectionsOpen = await clickNamed("Inspections");
     let inspections = { read: false, rows: [], error: "inspections were not opened" };
@@ -1084,6 +1113,14 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         : { present: true, rows: [], complete: false };
     }
 
+    if (relatedProjectFields.length) {
+      const have = new Set((projectInfo.fields || []).map((field) => field.label));
+      const extra = relatedProjectFields.filter((field) => field && field.label && !have.has(field.label));
+      if (extra.length) {
+        projectInfo = { read: true, fields: (projectInfo.fields || []).concat(extra), error: null };
+      }
+    }
+
     log({
       code: "read_shape",
       step: `info=${info.length} address=${info.some((field) => /work location|address/i.test(field.label))} description=${info.some((field) => field.label === "Project Description")} related=${related.rows.length} inspections=${inspections.rows.length}/${inspections.expected === undefined ? "" : inspections.expected} workflow_children=${workflow.stages.reduce((sum, stage) => sum + stage.children.length, 0)} reviews=${reviews ? reviews.rows.length : 0} documents=${documents.length}`,
@@ -1097,37 +1134,79 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     };
   }
 
-  async function attachmentFrameReady(candidate) {
+  async function readAttachmentList(candidate) {
     const element = await candidate.frameElement().catch(() => null);
-    if (!element) return false;
+    if (!element) return { frameVisible: false, list: { ready: false, reason: "form", links: [] } };
     const box = await element.boundingBox().catch(() => null);
     await element.dispose().catch(() => {});
-    if (!box || box.width < 40 || box.height < 40) return false;
-    return candidate.evaluate(() => {
-      const html = document.body ? document.body.innerHTML : "";
+    const frameVisible = Boolean(box && box.width >= 40 && box.height >= 40);
+    const snap = await candidate.evaluate(() => {
+      const form = document.querySelector("form");
+      const links = [...document.querySelectorAll("a")].map((anchor) => {
+        const style = window.getComputedStyle(anchor);
+        const rect = anchor.getBoundingClientRect();
+        const hidden = style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0;
+        return {
+          href: anchor.getAttribute("href") || "",
+          visible: !hidden && anchor.offsetParent !== null && rect.width > 0 && rect.height > 0,
+        };
+      }).filter((link) => /lnkFileName/i.test(link.href));
       const text = document.body ? document.body.innerText || "" : "";
-      return /lnkFileName/i.test(html) || /No records found/i.test(text);
-    }).catch(() => false);
+      return {
+        href: location.href,
+        action: form ? (form.getAttribute("action") || "") : null,
+        links,
+        emptyText: /No records found/i.test(text) ? "No records found" : "",
+      };
+    }).catch(() => null);
+    if (!snap) return { frameVisible, list: { ready: false, reason: "form", links: [] } };
+    return { frameVisible, list: attachmentListState(snap) };
+  }
+
+  async function readyAttachmentFrame() {
+    for (const candidate of page.frames()) {
+      if (!/\/FileUpload\/AttachmentsList\.aspx/i.test(candidate.url())) continue;
+      if (attachmentFrameAccepted(await readAttachmentList(candidate))) return candidate;
+    }
+    return null;
+  }
+
+  async function waitForAttachmentFrame(deadline) {
+    let frame = null;
+    while (Date.now() < deadline && !frame) {
+      frame = await readyAttachmentFrame();
+      if (!frame) await page.waitForTimeout(400);
+    }
+    return frame;
+  }
+
+  async function attachmentTabVisible() {
+    const handle = await page.evaluateHandle(() => {
+      const matches = (anchor) => {
+        const text = (anchor.textContent || "").replace(/\s+/g, " ").trim();
+        return (text === "Attachments" || text.startsWith("Attachments (")) && !/queryproject/i.test(anchor.getAttribute("href") || "");
+      };
+      return [...document.querySelectorAll("a")].find((anchor) => matches(anchor)) || null;
+    }).catch(() => null);
+    const link = handle && handle.asElement();
+    const box = link ? await link.boundingBox().catch(() => null) : null;
+    if (handle) await handle.dispose().catch(() => {});
+    return Boolean(box && box.width > 0 && box.height > 0);
   }
 
   async function openAttachmentFrame() {
-    const readyFrame = async () => {
-      for (const candidate of page.frames()) {
-        if (!/\/FileUpload\/AttachmentsList\.aspx/i.test(candidate.url())) continue;
-        if (await attachmentFrameReady(candidate)) return candidate;
-      }
-      return null;
-    };
-    let frame = await readyFrame();
+    let frame = await readyAttachmentFrame();
     if (frame) return frame;
     for (let attempt = 0; attempt < 2 && !frame; attempt += 1) {
-      await expandRecordInfo();
-      await clickNamed("Attachments");
-      const deadline = Date.now() + 15000;
-      while (Date.now() < deadline && !frame) {
-        frame = await readyFrame();
-        if (!frame) await page.waitForTimeout(400);
+      // After Plan Review the record URL is still open, but the attachment tab is covered.
+      // Reload the cap once so the filename click is not aimed at a hidden iframe.
+      if (attempt === 1 && focused) {
+        await paced(() => page.goto(capUrl(focused), { waitUntil: "domcontentloaded", timeout: 45000 }));
       }
+      await expandRecordInfo();
+      if (!(await attachmentTabVisible())) continue;
+      await clickNamed("Attachments");
+      frame = await waitForAttachmentFrame(Date.now() + 15000);
     }
     return frame;
   }
@@ -1166,14 +1245,23 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           return text.includes(wanted);
         }) || null;
       }, { eventTarget, fileName }).catch(() => null);
-      if (handle && handle.asElement()) return handle;
+      const found = handle && handle.asElement();
+      if (found) {
+        await found.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+        const box = await found.boundingBox().catch(() => null);
+        if (box && box.width > 0 && box.height > 0) return handle;
+      }
       if (handle) await handle.dispose().catch(() => {});
       const next = await frame.evaluateHandle((wantedPage) => {
         return [...document.querySelectorAll("a")].find((anchor) => {
           const href = anchor.getAttribute("href") || "";
+          const rect = anchor.getBoundingClientRect();
           return (anchor.textContent || "").trim() === String(wantedPage)
             && /gdvAttachmentList/i.test(href)
-            && !/lnkFileName/i.test(href);
+            && !/lnkFileName/i.test(href)
+            && anchor.offsetParent !== null
+            && rect.width > 0
+            && rect.height > 0;
         }) || null;
       }, pageNo + 1).catch(() => null);
       const nextLink = next && next.asElement();
@@ -1181,9 +1269,19 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         if (next) await next.dispose().catch(() => {});
         return null;
       }
-      await nextLink.click({ timeout: 8000 }).catch(() => null);
+      const nextBox = await nextLink.boundingBox().catch(() => null);
+      if (!nextBox || nextBox.width < 1 || nextBox.height < 1) {
+        await next.dispose().catch(() => {});
+        return null;
+      }
+      await nextLink.click({ timeout: 8000, noWaitAfter: true }).catch(() => null);
       await next.dispose().catch(() => {});
-      await frame.waitForFunction(() => /lnkFileName/i.test(document.body ? document.body.innerHTML : ""), { timeout: 10000 }).catch(() => null);
+      const pageDeadline = Date.now() + 10000;
+      let pageReady = false;
+      while (Date.now() < pageDeadline && !pageReady) {
+        pageReady = attachmentFrameAccepted(await readAttachmentList(frame));
+        if (!pageReady) await page.waitForTimeout(400);
+      }
     }
     return null;
   }
@@ -1242,24 +1340,39 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         if (!/lnkFileName/i.test(eventTarget) || /logout|signout|queryproject|downloadselected|upload|delete/i.test(eventTarget)) {
           throw new SafetyViolationError("attachment target is not a file link");
         }
-        let frame = await openAttachmentFrame();
-        let linkHandle = frame ? await findAttachmentLink(frame, eventTarget, doc.file_name) : null;
-        let link = linkHandle && linkHandle.asElement();
-        if (!link) {
+        let frame = null;
+        let linkHandle = null;
+        let link = null;
+        let openError = "attachment list is not open";
+        for (let attempt = 0; attempt < 2 && !link; attempt += 1) {
           if (linkHandle) await linkHandle.dispose().catch(() => {});
           frame = await openAttachmentFrame();
-          if (!frame) throw new PortalChangedError("attachment list is not open");
+          if (!frame) {
+            openError = "attachment list is not open";
+            continue;
+          }
           linkHandle = await findAttachmentLink(frame, eventTarget, doc.file_name);
           link = linkHandle && linkHandle.asElement();
           if (!link) {
-            if (linkHandle) await linkHandle.dispose().catch(() => {});
-            throw new PortalChangedError("attachment file link was not on the list");
+            openError = "attachment file link was not on the list";
+            continue;
+          }
+          const posted = await keepAttachmentQuery(frame);
+          if (!posted) {
+            link = null;
+            openError = "attachment form was not found";
+            continue;
+          }
+          await link.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+          const box = await link.boundingBox().catch(() => null);
+          if (!box || box.width < 1 || box.height < 1) {
+            link = null;
+            openError = "attachment file link was not visible";
           }
         }
-        const posted = await keepAttachmentQuery(frame);
-        if (!posted) {
-          await linkHandle.dispose().catch(() => {});
-          throw new PortalChangedError("attachment form was not found");
+        if (!link) {
+          if (linkHandle) await linkHandle.dispose().catch(() => {});
+          throw new PortalChangedError(openError);
         }
         let responseType = "";
         const onResponse = (res) => {

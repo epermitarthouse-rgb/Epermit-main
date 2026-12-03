@@ -12,7 +12,7 @@ const parse = require("../permit-sync/adapters/arlington-accela/parse");
 const norm = require("../permit-sync/adapters/arlington-accela/normalize");
 const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-accela/adapter");
 const { createArlingtonFileCapture } = require("../permit-sync/adapters/arlington-accela/capture");
-const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl } = require("../permit-sync/adapters/arlington-accela/content");
+const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl, attachmentListState, attachmentFrameAccepted } = require("../permit-sync/adapters/arlington-accela/content");
 const { buildBatch } = require("../permit-sync/core/ingest");
 const { keyedItem } = require("../permit-sync/core/canonical");
 const { jobScope } = require("../permit-sync/core/worker");
@@ -242,6 +242,40 @@ test("processing status maps placeholder due dates to empty and keeps the stage"
   assert.deepEqual(comments.map((row) => row.id), ["CB-1", "CB-10"]);
 });
 
+test("an attachment list is ready only when the iframe is visible and a filename link is visible", () => {
+  const href = "https://aca-prod.accela.com/ARLINGTONCO/FileUpload/AttachmentsList.aspx?Module=Building&capID1=22BG2&capID2=00000&capID3=01J2C";
+  const hiddenMarkup = attachmentListState({
+    href,
+    action: "AttachmentsList.aspx",
+    links: [{ href: "javascript:__doPostBack('ctl00$lnkFileName','')", visible: false }],
+    emptyText: "",
+  });
+  assert.equal(hiddenMarkup.ready, false);
+  assert.equal(hiddenMarkup.reason, "list");
+  assert.equal(attachmentFrameAccepted({ frameVisible: true, list: hiddenMarkup }), false);
+  const visible = attachmentListState({
+    href,
+    action: "AttachmentsList.aspx",
+    links: [{ href: "javascript:__doPostBack('ctl00$lnkFileName','')", visible: true }],
+    emptyText: "",
+  });
+  assert.equal(visible.ready, true);
+  assert.equal(visible.links.length, 1);
+  assert.equal(attachmentFrameAccepted({ frameVisible: false, list: visible }), false);
+  assert.equal(attachmentFrameAccepted({ frameVisible: true, list: visible }), true);
+  const empty = attachmentListState({ href, action: "AttachmentsList.aspx", links: [], emptyText: "No records found." });
+  assert.equal(empty.ready, true);
+  assert.equal(empty.empty, true);
+  assert.equal(attachmentFrameAccepted({ frameVisible: true, list: empty }), true);
+  const loggedOut = attachmentListState({
+    href,
+    action: "AttachmentsList.aspx?action=logout",
+    links: [{ href: "javascript:__doPostBack('ctl00$lnkFileName','')", visible: true }],
+  });
+  assert.equal(loggedOut.ready, false);
+  assert.equal(loggedOut.reason, "form");
+});
+
 function recordPage(module, total, rows) {
   return { rows, total, pageSize: 10 };
 }
@@ -453,6 +487,18 @@ test("related records keep the permit, type and date and do not treat the header
   assert.equal(rows[0].dateRaw, "06/17/2026");
   assert.equal(rows[0].module, "Zoning");
   assert.equal(rows[1].recordType, "Fire");
+  const dump = parse.parseRelatedRecords(`
+    <table>
+      <tr><td>Record Number</td><td>Record Type</td></tr>
+      <tr><td>COFO26-00417</td><td>Certificate of Occupancy</td></tr>
+      <tr><td>CEPL21-00073 ProjecInformatio Is the work in a residential building that is 3 stories CNT_1 qty_dflu ${"x".repeat(200)} Project ID B2201003 Accela CAP ID 22CAP-00000-00001 Review Type 116 Plan Review Project Name Kitchen remodel Address 4427 31ST ST S CPHD Case # 21-100</td></tr>
+    </table>`);
+  assert.deepEqual(dump.map((row) => row.permitNumber), ["COFO26-00417"]);
+  const recovered = parse.projectInfoFromRelatedDump(`<table><tr><td>CEPL21-00073 ProjecInformatio Is the work in a residential building CNT_1 qty_dflu Project ID B2201003 Accela CAP ID 22CAP-00000-00001 Review Type 116 Plan Review Project Name Kitchen remodel Address 4427 31ST ST S CPHD Case # 21-100</td></tr></table>`);
+  assert.equal(recovered.find((field) => field.label === "Project ID").value, "B2201003");
+  assert.equal(recovered.find((field) => field.label === "Plan Review Project Name").value, "Kitchen remodel");
+  assert.equal(parse.relatedRecordsConfirmedEmpty("<div>Related Records</div><div>No records found.</div>"), true);
+  assert.equal(parse.relatedRecordsConfirmedEmpty(`<td>${"ProjecInformatio ".repeat(40)}</td>`), false);
   const inspections = parse.parseInspections(`
     <div>Completed (2) Approved - 1; Rejected - 1
       Approved C. Framing (34252958) Result on 09/18/2026 at 12:52 PM
@@ -532,6 +578,39 @@ test("inspections, related records and project information stay out of the offic
   assert.equal(sections.tasks.tables.permit_tasks[0].fields.due_at, null);
   assert.equal(sections.workflows.tables.permit_workflows[0].fields.state, "Previously active");
   assert.equal(sections.files.status, "ok");
+});
+
+test("a project-info form is stored as project information and is not a related record", async () => {
+  const adapter = createArlingtonAdapter({
+    transport: {
+      async readPermit() {
+        return {
+          header: { statusRaw: "Expired", expirationRaw: "05/02/2024" },
+          module: "Building",
+          info: [{ label: "Work Location", value: "4427 31ST ST S" }],
+          related: {
+            read: true,
+            confirmedEmpty: false,
+            rows: [
+              { permitNumber: "COFO26-00417", recordType: "Certificate of Occupancy", module: "Zoning", cap1: "26REC", cap2: "00000", cap3: "00DW4" },
+              { permitNumber: "CEPL21-00073", recordType: `ProjecInformatio Is the work in a residential building CNT_1 qty_dflu ${"x".repeat(180)} Project ID B2201003 Accela CAP ID 22CAP-00000-00001 Review Type 116 Plan Review Project Name Kitchen remodel Address 4427 31ST ST S CPHD Case # 21-100` },
+            ],
+          },
+          projectInfo: { read: false, fields: [], error: "project information was not opened" },
+          workflow: { recognized: true, expanded: true, stages: [{ name: "Inspection", children: [] }] },
+          files: { read: true, complete: false, documents: [], folders: [], error: "attachment list was not ready" },
+        };
+      },
+    },
+  });
+  const { sections } = await adapter.fetchPermit({ portal_record_id: "22BG2-00000-01J2C|Building", permit_number: "B2201008" });
+  const related = sections.info.raw.groups.find((g) => g.title === "Related Records");
+  const project = sections.info.raw.groups.find((g) => g.title === "Project Information");
+  assert.deepEqual(related.rows.map((row) => row.permitNumber), ["COFO26-00417"]);
+  assert.equal(related.confirmedEmpty, false);
+  assert.equal(project.fields.find((field) => field.label === "Plan Review Project Name").value, "Kitchen remodel");
+  assert.equal(sections.info.status, "ok");
+  assert.equal(sections.files.status, "partial");
 });
 
 test("a daily Arlington source is enqueued by the shared scheduler and does not enable DC", async () => {
@@ -852,4 +931,24 @@ test("a partial refresh keeps a complete section and an Accela-only file list ke
   const afterFailed = (await h.db.query(`SELECT status FROM permit_section_state WHERE permit_id = $1 AND section = 'workflows'`, [permitId])).rows[0];
   assert.equal(afterFailed.status, "ok");
   assert.deepEqual(await still("eplan:100"), { download_status: "stored", has_path: true, active: true });
+
+  const infoBatch = (status, payload) => buildBatch({
+    adapterKey: "arlington-accela",
+    portalRecordId: "22BG2-00000-01J2C|Building",
+    sections: {
+      info: { status, sourceKind: "html", fields: { address: "4427 31ST ST S" }, raw: payload },
+    },
+  }).batch;
+  await h.rpc("apply_permit_sync_batch", infoBatch("ok", {
+    groups: [{ title: "Related Records", rows: [{ permitNumber: "COFO26-00417", recordType: "Certificate of Occupancy" }] }],
+  }));
+  await h.rpc("apply_permit_sync_batch", infoBatch("partial", {
+    groups: [{ title: "Related Records", rows: [], confirmedEmpty: false }],
+  }));
+  const snaps = (await h.db.query(
+    `SELECT payload FROM permit_snapshots WHERE permit_id = $1 AND section = 'info' ORDER BY captured_at DESC`,
+    [permitId],
+  )).rows;
+  assert.equal(snaps.length, 1);
+  assert.equal(snaps[0].payload.groups[0].rows[0].permitNumber, "COFO26-00417");
 });

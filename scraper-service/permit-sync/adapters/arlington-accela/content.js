@@ -97,6 +97,32 @@ function attachmentPostUrl(frameUrl, formAction) {
   return action.toString();
 }
 
+function attachmentLinkVisible(link) {
+  if (!link || link.visible !== true) return false;
+  const href = String(link.href || "");
+  return /lnkFileName/i.test(href) && !/downloadselected|queryproject|logout|signout/i.test(href);
+}
+
+/**
+ * Ready means the iframe is the AttachmentsList form and a filename link is visible,
+ * or the portal text says the list is empty. The string lnkFileName in hidden markup is not a list.
+ */
+function attachmentListState({ href, action, links, emptyText } = {}) {
+  const postUrl = attachmentPostUrl(href, action);
+  if (!postUrl) return { ready: false, reason: "form", postUrl: null, links: [] };
+  const visible = (Array.isArray(links) ? links : []).filter(attachmentLinkVisible);
+  if (visible.length) return { ready: true, reason: null, postUrl, links: visible, empty: false };
+  if (/no records found/i.test(String(emptyText || ""))) {
+    return { ready: true, reason: null, postUrl, links: [], empty: true };
+  }
+  return { ready: false, reason: "list", postUrl, links: [] };
+}
+
+/** A hidden iframe is not the attachment list, even when its document already contains file links. */
+function attachmentFrameAccepted({ frameVisible, list } = {}) {
+  return Boolean(frameVisible && list && list.ready && (list.empty || (list.links && list.links.length)));
+}
+
 function attachmentFileUrl(html, pageUrl) {
   let base;
   try { base = new URL(String(pageUrl || "")); } catch (_) { return null; }
@@ -115,4 +141,7 @@ function attachmentFileUrl(html, pageUrl) {
   return null;
 }
 
-module.exports = { classifyPortalBody, isLoginPage, magic, attachmentFileUrl, attachmentPostUrl };
+module.exports = {
+  classifyPortalBody, isLoginPage, magic, attachmentFileUrl, attachmentPostUrl,
+  attachmentListState, attachmentFrameAccepted,
+};

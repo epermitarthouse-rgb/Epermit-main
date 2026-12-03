@@ -377,7 +377,35 @@ function parseAccelaAttachments(html) {
 
 const HEADER_CELL = /^(type|inspection|inspection type|date|status|result|record|permit|relationship|description|name)$/i;
 
-/** Related Records table. The other permit is recorded, not opened. */
+/** ePlan Project Information that was scraped into a table cell is not a related permit. */
+function isProjectInfoDump(value) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  if (!text) return false;
+  if (text.length > 160) return true;
+  return /projec\s*t?\s*info|is the work in a residential|\bCNT_\d|\bqty_dflu|plan review project name|unity\s*form/i.test(text);
+}
+
+function relatedDumpText(html) {
+  const chunks = [];
+  for (const tr of rowsOf(html)) {
+    for (const cell of cellsOf(tr)) {
+      if (isProjectInfoDump(cell)) chunks.push(cell);
+    }
+  }
+  return chunks.join(" ");
+}
+
+/** The related-records panel said there are none. A project-info form on the same page is not that confirmation. */
+function relatedRecordsConfirmedEmpty(html) {
+  if (relatedDumpText(html)) return false;
+  const text = stripTags(html);
+  if (!text || text.length > 2500) return false;
+  if (/no related records|there are no related records|you have not added any related records/i.test(text)) return true;
+  if (/related records[\s\S]{0,180}no records found/i.test(text)) return true;
+  return /record number/i.test(text) && /no records found/i.test(text);
+}
+
+/** Related Records table. The other permit is recorded, not opened. A project-info form is not a record type. */
 function parseRelatedRecords(html) {
   const rows = [];
   const seen = new Set();
@@ -394,7 +422,10 @@ function parseRelatedRecords(html) {
     if (seen.has(key)) continue;
     seen.add(key);
     const dateRaw = cells.find((c) => /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(c)) || null;
-    const recordType = cells.find((c) => c && c !== permitNumber && c !== dateRaw && !/^view$/i.test(c)) || null;
+    const candidates = cells.filter((c) => c && c !== permitNumber && c !== dateRaw && !/^view$/i.test(c));
+    const recordType = candidates.find((c) => !isProjectInfoDump(c)) || null;
+    const dump = candidates.some(isProjectInfoDump);
+    if (dump && !link && !recordType) continue;
     rows.push({
       permitNumber,
       module: q && q.get("Module"),
@@ -407,6 +438,10 @@ function parseRelatedRecords(html) {
     });
   }
   return rows;
+}
+
+function projectInfoFromRelatedDump(html) {
+  return parseProjectInformation(relatedDumpText(html));
 }
 
 function inspectionExpected(html) {
@@ -489,7 +524,11 @@ module.exports = {
   isPortalFileName,
   parseEplanDocuments,
   parseAccelaAttachments,
+  isProjectInfoDump,
+  relatedDumpText,
+  relatedRecordsConfirmedEmpty,
   parseRelatedRecords,
+  projectInfoFromRelatedDump,
   parseInspections,
   inspectionExpected,
   eplanPageState,
