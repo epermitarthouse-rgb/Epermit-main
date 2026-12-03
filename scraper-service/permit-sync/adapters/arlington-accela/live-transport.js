@@ -1406,6 +1406,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             continue;
           }
           let responseType = "";
+          let suggestedName = "";
           const onResponse = (res) => {
             try {
               if (res.request().method() !== "POST" || !/\/FileUpload\/AttachmentsList\.aspx/i.test(res.url())) return;
@@ -1428,6 +1429,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
               throw err;
             });
             const download = await downloadPromise;
+            try { suggestedName = String(download.suggestedFilename() || ""); } catch (_) { suggestedName = ""; }
             await download.saveAs(opts.dest);
           } catch (err) {
             if (err && err.code === "portal_changed" && /not visible/i.test(String(err.message)) && attempt === 0) {
@@ -1449,7 +1451,10 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           const bytes = header.subarray(0, read);
           if (challengeText(bytes)) throw holdLimit(1800);
           if (isLoginPage(bytes)) throw new SessionEndedError("Accela session ended");
-          const checked = classifyPortalBody({ header: bytes, size, contentType: responseType || "application/octet-stream" });
+          const checked = classifyPortalBody({
+            header: bytes, size, contentType: responseType || "application/octet-stream",
+            fileName: suggestedName || (doc && doc.file_name) || "",
+          });
           if (!checked.ok) throw new PortalChangedError(`accela_attachment_${checked.error}`);
           return { path: opts.dest, header: bytes, size, contentType: checked.contentType, endpoint: "accela_attachment" };
         }

@@ -52,10 +52,36 @@ function looksLikeHtml(header) {
   return text.startsWith("<!doctype html") || text.startsWith("<html") || text.startsWith("<head") || text.startsWith("<script");
 }
 
+const TEXT_FILE_NAME = /\.(csv|tsv|txt)(?=$|[\s)"'])/i;
+const TEXT_FILE_TYPE = /^(text\/csv|application\/csv|text\/tab-separated-values|application\/vnd\.ms-excel)$/i;
+
+/** No NUL or other control byte except tab, CR, LF, FF. Bytes >= 0x80 are allowed (UTF-8 or Latin-1). */
+function looksLikeText(header) {
+  if (!header.length) return false;
+  for (const b of header) {
+    if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d && b !== 0x0c) return false;
+    if (b === 0x7f) return false;
+  }
+  return true;
+}
+
+/**
+ * A CSV or TXT export has no magic number. It is a file only when its name or response type says
+ * so and the bytes are plain text, never markup.
+ */
+function textFileType(head, type, fileName) {
+  const base = type.split(";")[0].trim();
+  if (/text\/html|application\/json/i.test(base) || looksLikeHtml(head) || !looksLikeText(head)) return null;
+  const ext = (String(fileName || "").match(TEXT_FILE_NAME) || [])[1];
+  if (ext) return { csv: "text/csv", tsv: "text/tab-separated-values", txt: "text/plain" }[ext.toLowerCase()];
+  if (TEXT_FILE_TYPE.test(base)) return /tab-separated/i.test(base) ? "text/tab-separated-values" : "text/csv";
+  return null;
+}
+
 /**
  * @returns {{ ok: true, contentType: string, kind: string } | { ok: false, error: string }}
  */
-function classifyPortalBody({ header, size, contentType }) {
+function classifyPortalBody({ header, size, contentType, fileName }) {
   const bytes = Number(size) || 0;
   const head = headerOf(header);
   const type = String(contentType || "");
@@ -66,6 +92,10 @@ function classifyPortalBody({ header, size, contentType }) {
     if (/image\/png/i.test(type) && kind !== "png") return { ok: false, error: "content_type_mismatch" };
     if (/image\/jpe?g/i.test(type) && kind !== "jpeg") return { ok: false, error: "content_type_mismatch" };
     return { ok: true, contentType: typeFor(kind, type), kind };
+  }
+  if (!kind) {
+    const textType = textFileType(head, type, fileName);
+    if (textType) return { ok: true, contentType: textType, kind: "text" };
   }
   if ((HTML_TYPE.test(type) && kind !== "xml") || looksLikeHtml(head)) return { ok: false, error: "html_instead_of_file" };
   if (!kind) return { ok: false, error: "unrecognized_file" };

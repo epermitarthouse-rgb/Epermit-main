@@ -410,6 +410,24 @@ test("Accela bodies keep real file types and reject an empty body, HTML, and a t
   assert.equal(policy.downloadLimits({}).maxBytes, 50 * 1024 * 1024);
 });
 
+test("An Accela CSV attachment is stored as text/csv; markup and unnamed text are still rejected", () => {
+  const CSV = Buffer.from("ADDRESS,STREET,ZIP\r\n1234,N GLEBE RD,22201\r\n", "latin1");
+  const name = "Other Supporting Document - CSV_EXPORTS\\New_Address_Summary_20220519_171652.csv (INAD22-00028)";
+  const csv = classifyPortalBody({ header: CSV, size: CSV.length, contentType: "application/octet-stream", fileName: name });
+  assert.deepEqual(csv, { ok: true, contentType: "text/csv", kind: "text" });
+  assert.equal(classifyPortalBody({ header: CSV, size: CSV.length, contentType: "application/octet-stream", fileName: "New_Address_Summary.csv" }).contentType, "text/csv");
+  assert.equal(classifyPortalBody({ header: CSV, size: CSV.length, contentType: "text/csv" }).contentType, "text/csv");
+  assert.equal(classifyPortalBody({ header: CSV, size: CSV.length, contentType: "text/plain", fileName: "notes.txt" }).contentType, "text/plain");
+  assert.equal(classifyPortalBody({ header: CSV, size: CSV.length, contentType: "text/csv", fileName: name }).ok, true);
+  assert.equal(classifyPortalBody({ header: CSV, size: CSV.length, contentType: "application/octet-stream" }).error, "unrecognized_file");
+  assert.equal(classifyPortalBody({ header: CSV, size: CSV.length, contentType: "text/plain" }).error, "html_instead_of_file");
+  const page = Buffer.from("<!doctype html><html>attachment page</html>");
+  assert.equal(classifyPortalBody({ header: page, size: page.length, contentType: "application/octet-stream", fileName: name }).error, "html_instead_of_file");
+  assert.equal(classifyPortalBody({ header: CSV, size: CSV.length, contentType: "application/json", fileName: name }).error, "html_instead_of_file");
+  const binary = Buffer.from([0x41, 0x42, 0x00, 0x01, 0x02, 0x43]);
+  assert.equal(classifyPortalBody({ header: binary, size: binary.length, contentType: "application/octet-stream", fileName: name }).error, "unrecognized_file");
+});
+
 test("Arlington capture has no file or byte cap, resumes after a stop, and does not download a stored file again", async () => {
   const many = Array.from({ length: 11 }, (_, i) => ({
     id: `f${i}`,

@@ -52,7 +52,7 @@ function createArlingtonFileCapture({ transport, repo, storage, env = process.en
         const digest = body && body.sha256 ? { sha256: body.sha256, size: body.size, path: saved } : fileDigest(saved);
         const header = (body && body.header) || (body && body.buf) || fs.readFileSync(saved).subarray(0, 512);
         const size = Number((body && body.size) || digest.size) || 0;
-        const checked = classifyPortalBody({ header, size, contentType: body && body.contentType });
+        const checked = classifyPortalBody({ header, size, contentType: body && body.contentType, fileName: doc.file_name });
         if (!checked.ok) {
           if (checked.error === "html_instead_of_file" && isLoginPage(header)) {
             const err = new Error("portal session ended");
