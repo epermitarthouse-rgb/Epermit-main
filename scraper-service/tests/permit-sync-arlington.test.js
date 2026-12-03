@@ -14,6 +14,8 @@ const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-ac
 const { createArlingtonFileCapture } = require("../permit-sync/adapters/arlington-accela/capture");
 const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl } = require("../permit-sync/adapters/arlington-accela/content");
 const { buildBatch } = require("../permit-sync/core/ingest");
+const { keyedItem } = require("../permit-sync/core/canonical");
+const { jobScope } = require("../permit-sync/core/worker");
 const { downloadDecision } = require("../permit-sync/core/downloads");
 const { ShutdownError, LeaseLostError } = require("../permit-sync/core/errors");
 const policy = require("../permit-sync/deep/policy");
@@ -781,4 +783,73 @@ test("progress accepts an Arlington record id and still rejects a bare pipe", ()
   assert.equal(id.test("|Building"), false);
   assert.equal(id.test("26REC-00000-009BF|Building|extra"), false);
   assert.doesNotMatch(sql, /_permit_sync_validate_options/);
+});
+
+test("Arlington job scope strips the adapter prefix and still matches the stored record id", () => {
+  const job = { adapter_key: "arlington-accela", options: { only_portal_record_ids: ["arlington-accela:22BG2-00000-01J2C|Building"] } };
+  assert.deepEqual(jobScope(job), ["22BG2-00000-01J2C|Building"]);
+  assert.deepEqual(jobScope(job, ["22BG2-00000-01J2C|Building"]), ["22BG2-00000-01J2C|Building"]);
+  const dc = { adapter_key: "dc-projectdox", options: { only_portal_record_ids: ["11105"] } };
+  assert.deepEqual(jobScope(dc), ["11105"]);
+});
+
+test("a partial refresh keeps a complete section and an Accela-only file list keeps stored ePlan files", async () => {
+  const { createDeepDb } = require("./helpers/permit-sync-deep");
+  const h = await createDeepDb();
+  const doc = (key, name) => keyedItem(key, { file_name: name, download_permitted: true, folder_name: "Attachments" });
+  const stage = (name) => keyedItem(name, { name, subtype: "Processing Status", state: "Listed" });
+  const batch = (status, docs, stages) => buildBatch({
+    adapterKey: "arlington-accela",
+    portalRecordId: "22BG2-00000-01J2C|Building",
+    sections: {
+      files: {
+        status,
+        sourceKind: "html",
+        tables: { permit_documents: docs },
+        error: status === "ok" ? undefined : "attachment list was not ready",
+      },
+      workflows: {
+        status,
+        sourceKind: "html",
+        tables: { permit_workflows: stages },
+        error: status === "ok" ? undefined : "workflow stages were not fully expanded",
+      },
+    },
+  }).batch;
+  const first = await h.rpc("apply_permit_sync_batch", batch("ok", [
+    doc("eplan:100", "plan.pdf"),
+    doc("accela:keep", "permit.pdf"),
+    doc("accela:drop", "old.pdf"),
+  ], [stage("Issuance"), stage("Inspection")]));
+  const permitId = first.permit_id;
+  const eplanId = (await h.db.query(`SELECT id FROM permit_documents WHERE permit_id = $1 AND portal_file_id = 'eplan:100'`, [permitId])).rows[0].id;
+  const sha = "ab".repeat(32);
+  const recorded = await h.svc(`SELECT public.record_permit_document_capture_v2($1, $2::jsonb)`, [eplanId, JSON.stringify({
+    status: "stored", access_path: "download", storage_path: `${permitId}/files/eplan_100.pdf`, sha256: sha,
+    size_bytes: 1200, content_type: "application/pdf", source_endpoint: "accela_attachment",
+  })]);
+  assert.equal(recorded, "stored");
+
+  await h.rpc("apply_permit_sync_batch", batch("partial", [doc("accela:keep", "permit.pdf")], [stage("Issuance")]));
+  const section = (await h.db.query(`SELECT section, status, item_count FROM permit_section_state WHERE permit_id = $1 AND section IN ('files', 'workflows') ORDER BY section`, [permitId])).rows;
+  assert.deepEqual(section, [
+    { section: "files", status: "ok", item_count: 3 },
+    { section: "workflows", status: "ok", item_count: 2 },
+  ]);
+  const still = async (key) => (await h.db.query(
+    `SELECT download_status, storage_path IS NOT NULL AS has_path, removed_at IS NULL AS active FROM permit_documents WHERE permit_id = $1 AND portal_file_id = $2`,
+    [permitId, key],
+  )).rows[0];
+  assert.deepEqual(await still("eplan:100"), { download_status: "stored", has_path: true, active: true });
+  assert.equal((await still("accela:drop")).active, true);
+
+  await h.rpc("apply_permit_sync_batch", batch("ok", [doc("accela:keep", "permit.pdf")], [stage("Issuance"), stage("Inspection")]));
+  assert.deepEqual(await still("eplan:100"), { download_status: "stored", has_path: true, active: true });
+  assert.equal((await still("accela:drop")).active, false, "a complete list still removes an Accela file that is gone");
+  assert.equal((await still("accela:keep")).active, true);
+
+  await h.rpc("apply_permit_sync_batch", batch("failed", [], []));
+  const afterFailed = (await h.db.query(`SELECT status FROM permit_section_state WHERE permit_id = $1 AND section = 'workflows'`, [permitId])).rows[0];
+  assert.equal(afterFailed.status, "ok");
+  assert.deepEqual(await still("eplan:100"), { download_status: "stored", has_path: true, active: true });
 });

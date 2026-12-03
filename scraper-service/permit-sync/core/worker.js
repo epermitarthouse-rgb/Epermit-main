@@ -85,10 +85,19 @@ function emptySectionTally() {
  * worker's own filter (PERMIT_SYNC_ONLY_PORTAL_RECORD_IDS). null = every discovered permit. runJob also accepts
  * the worker filter as a function of the job (its ids for the job's adapter).
  */
+function scopeId(job, id) {
+  const value = String(id);
+  if (job && job.adapter_key === "arlington-accela") {
+    const prefixed = /^arlington-accela:(.+)$/.exec(value);
+    if (prefixed) return prefixed[1];
+  }
+  return value;
+}
+
 function jobScope(job, workerScope = null) {
   const fromJob = job && job.options && Array.isArray(job.options.only_portal_record_ids)
-    ? job.options.only_portal_record_ids.map(String) : null;
-  const fromWorker = Array.isArray(workerScope) && workerScope.length ? workerScope.map(String) : null;
+    ? job.options.only_portal_record_ids.map((id) => scopeId(job, id)) : null;
+  const fromWorker = Array.isArray(workerScope) && workerScope.length ? workerScope.map((id) => scopeId(job, id)) : null;
   if (fromJob && fromWorker) return fromJob.filter((id) => fromWorker.includes(id));
   return fromJob || fromWorker;
 }

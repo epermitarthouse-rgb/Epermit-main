@@ -386,8 +386,13 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         link.click(opts),
       ]);
       return await paced(() => click({ timeout: 8000 })).then(() => true).catch(async (err) => {
-        if (!/not stable|timeout|detached|intercept/i.test(String(err && err.message))) throw err;
+        const msg = String(err && err.message);
+        if (!/not stable|timeout|detached|intercept/i.test(msg)) throw err;
         await page.waitForTimeout(600);
+        // A hidden tab is not clicked with force: that reports success and leaves the panel closed.
+        if (/waiting for element to be visible|element is not visible/i.test(msg) && !/intercept/i.test(msg)) {
+          return paced(() => click({ timeout: 8000 })).then(() => true).catch(() => false);
+        }
         return paced(() => link.click({ force: true, timeout: 8000 })).then(() => true).catch(() => false);
       });
     } finally {
@@ -537,6 +542,10 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     return page.frames().find((frame) => /\/PlanReviewIntegrated\//i.test(frame.url()) && !/SignIn|SignOut|QueryProject/i.test(frame.url()));
   }
 
+  async function visiblePageText() {
+    return page.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => "");
+  }
+
   async function openEplan() {
     const opened = await clickNamed("Plan Review");
     if (!opened) return { state: "missing" };
@@ -544,29 +553,36 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     let frame = null;
     while (Date.now() < deadline && !frame) {
       await assertSession();
-      const onPage = eplanPageState(await page.content().catch(() => ""));
-      if (onPage === "unused" || onPage === "no_approved_sets") return { state: onPage };
-      if (onPage === "unavailable" || onPage === "gateway") {
+      // Visible text only. The full page HTML includes the unused sentence in scripts and hidden markup,
+      // and treating that as a finished ePlan read deletes previously stored ePlan files.
+      const onPage = eplanPageState(await visiblePageText());
+      if (onPage === "unused" || onPage === "no_approved_sets") {
+        frame = eplanFrame();
+        if (frame) break;
+        if (Date.now() + 1500 >= deadline) return { state: onPage };
+      } else if (onPage === "unavailable" || onPage === "gateway") {
         await page.waitForTimeout(2000);
-        const again = eplanPageState(await page.content().catch(() => ""));
-        if (again === "unused" || again === "no_approved_sets") return { state: again };
-        const recovered = eplanFrame();
-        if (recovered && !eplanPageState(await recovered.content().catch(() => ""))) return { state: "open", frame: recovered };
-        return { state: again || onPage };
+        const again = eplanPageState(await visiblePageText());
+        frame = eplanFrame();
+        if (frame && !eplanPageState(await frame.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => ""))) break;
+        if ((again === "unused" || again === "no_approved_sets") && !frame && Date.now() + 1500 >= deadline) return { state: again };
+        if ((again === "unavailable" || again === "gateway") && Date.now() + 1500 >= deadline) return { state: again || onPage };
+        frame = null;
+      } else {
+        frame = eplanFrame();
       }
-      frame = eplanFrame();
       if (!frame) await page.waitForTimeout(500);
     }
     if (!frame) {
-      const onPage = eplanPageState(await page.content().catch(() => ""));
+      const onPage = eplanPageState(await visiblePageText());
       return { state: onPage || "missing" };
     }
-    const html = await frame.content().catch(() => "");
-    const state = eplanPageState(html);
+    const frameText = () => frame.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => "");
+    const state = eplanPageState(await frameText());
     if (state === "unused") return { state };
     if (state === "gateway" || state === "unavailable") {
       await page.waitForTimeout(2000);
-      const again = eplanPageState(await frame.content().catch(() => ""));
+      const again = eplanPageState(await frameText());
       if (again) return { state: again };
       return { state: "open", frame };
     }
@@ -1042,7 +1058,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             const childRead = await readEplanFolder(eplan.frame, child);
             if (!childRead.activated) {
               const present = await labelInFrame(eplan.frame, child);
-              if (!present || /supporting/i.test(child)) continue;
+              if (!present) continue;
               complete = false;
               error = error || `${child} was not opened`;
               continue;
@@ -1081,24 +1097,39 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     };
   }
 
-  async function openAttachmentFrame() {
-    let frame = page.frames().find((item) => /\/FileUpload\/AttachmentsList\.aspx/i.test(item.url()));
-    const ready = async (candidate) => candidate.waitForFunction(() => {
+  async function attachmentFrameReady(candidate) {
+    const element = await candidate.frameElement().catch(() => null);
+    if (!element) return false;
+    const box = await element.boundingBox().catch(() => null);
+    await element.dispose().catch(() => {});
+    if (!box || box.width < 40 || box.height < 40) return false;
+    return candidate.evaluate(() => {
       const html = document.body ? document.body.innerHTML : "";
       const text = document.body ? document.body.innerText || "" : "";
       return /lnkFileName/i.test(html) || /No records found/i.test(text);
-    }, { timeout: 15000 }).then(() => true).catch(() => false);
-    if (frame && await ready(frame)) return frame;
-    await expandRecordInfo();
-    const opened = await clickNamed("Attachments");
-    if (!opened) return null;
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-      frame = page.frames().find((item) => /\/FileUpload\/AttachmentsList\.aspx/i.test(item.url()));
-      if (frame && await ready(frame)) return frame;
-      await page.waitForTimeout(400);
+    }).catch(() => false);
+  }
+
+  async function openAttachmentFrame() {
+    const readyFrame = async () => {
+      for (const candidate of page.frames()) {
+        if (!/\/FileUpload\/AttachmentsList\.aspx/i.test(candidate.url())) continue;
+        if (await attachmentFrameReady(candidate)) return candidate;
+      }
+      return null;
+    };
+    let frame = await readyFrame();
+    if (frame) return frame;
+    for (let attempt = 0; attempt < 2 && !frame; attempt += 1) {
+      await expandRecordInfo();
+      await clickNamed("Attachments");
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline && !frame) {
+        frame = await readyFrame();
+        if (!frame) await page.waitForTimeout(400);
+      }
     }
-    return null;
+    return frame;
   }
 
   async function keepAttachmentQuery(frame) {
@@ -1121,7 +1152,9 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       const handle = await frame.evaluateHandle(({ eventTarget: target, fileName: name }) => {
         const links = [...document.querySelectorAll("a")].filter((anchor) => {
           const href = anchor.getAttribute("href") || "";
-          return /lnkFileName/i.test(href) && !/downloadselected|queryproject|logout|signout/i.test(href);
+          const box = anchor.getBoundingClientRect();
+          return /lnkFileName/i.test(href) && !/downloadselected|queryproject|logout|signout/i.test(href)
+            && anchor.offsetParent !== null && box.width > 0 && box.height > 0;
         });
         const exact = links.find((anchor) => (anchor.getAttribute("href") || "").includes(target));
         if (exact) return exact;
@@ -1209,13 +1242,19 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         if (!/lnkFileName/i.test(eventTarget) || /logout|signout|queryproject|downloadselected|upload|delete/i.test(eventTarget)) {
           throw new SafetyViolationError("attachment target is not a file link");
         }
-        const frame = await openAttachmentFrame();
-        if (!frame) throw new PortalChangedError("attachment list is not open");
-        const linkHandle = await findAttachmentLink(frame, eventTarget, doc.file_name);
-        const link = linkHandle && linkHandle.asElement();
+        let frame = await openAttachmentFrame();
+        let linkHandle = frame ? await findAttachmentLink(frame, eventTarget, doc.file_name) : null;
+        let link = linkHandle && linkHandle.asElement();
         if (!link) {
           if (linkHandle) await linkHandle.dispose().catch(() => {});
-          throw new PortalChangedError("attachment file link was not on the list");
+          frame = await openAttachmentFrame();
+          if (!frame) throw new PortalChangedError("attachment list is not open");
+          linkHandle = await findAttachmentLink(frame, eventTarget, doc.file_name);
+          link = linkHandle && linkHandle.asElement();
+          if (!link) {
+            if (linkHandle) await linkHandle.dispose().catch(() => {});
+            throw new PortalChangedError("attachment file link was not on the list");
+          }
         }
         const posted = await keepAttachmentQuery(frame);
         if (!posted) {
@@ -1234,7 +1273,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         const downloadPromise = page.waitForEvent("download", { timeout: 45000 });
         downloadPromise.catch(() => {});
         try {
-          await paced(() => link.click({ timeout: 8000 })).catch((err) => {
+          await paced(() => link.click({ timeout: 8000, noWaitAfter: true })).catch((err) => {
             if (!/download is starting|net::ERR_ABORTED/i.test(String(err && err.message))) throw err;
           });
           const download = await downloadPromise;
