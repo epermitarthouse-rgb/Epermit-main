@@ -28,6 +28,11 @@ const STATUS_OPTIONS = [
   ["in_review", "In Review"],
   ["resubmit", "Resubmit"],
   ["approved", "Approved"],
+  ["finaled", "Finaled"],
+  ["issued", "Issued"],
+  ["inspection", "Inspection"],
+  ["expired", "Expired"],
+  ["withdrawn", "Withdrawn"],
   ["other", "Other"],
 ] as const;
 

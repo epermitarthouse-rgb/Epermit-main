@@ -25,7 +25,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { runLoop, supabaseWorkerRpc } = require("./core/worker");
-const { AuthError, PortalChangedError } = require("./core/errors");
+const { AuthError, PortalChangedError, RateLimitedError } = require("./core/errors");
 const { createDcAdapter } = require("./adapters/dc-projectdox/adapter");
 const { DeferredError } = require("./core/errors");
 const dcCredentialLock = require("../lib/dc-credential-lock");
@@ -33,6 +33,7 @@ const { createDcLiveTransport, LIVE_APPROVAL_VALUE } = require("./adapters/dc-pr
 const { ADAPTER_KEY: DC_KEY } = require("./adapters/dc-projectdox/normalize");
 const { createMontgomeryAdapter, ADAPTER_KEY: MONTGOMERY_KEY } = require("./adapters/montgomery-projectdox/adapter");
 const { createPgcAdapter, ADAPTER_KEY: PGC_KEY } = require("./adapters/pgc-projectdox/adapter");
+const { createArlingtonAdapter, ADAPTER_KEY: ARLINGTON_KEY } = require("./adapters/arlington-accela/adapter");
 const { MONTGOMERY, PGC } = require("./adapters/projectdox-tenants");
 const {
   looksLikeEncryptedEnvelope,
@@ -54,6 +55,14 @@ function workerScope(env) {
 }
 
 const SCOPE_ENTRY = /^(?:([a-z0-9][a-z0-9-]{1,40}):)?([0-9]{1,12})$/;
+/** Arlington ids are cap triples plus a module. Unprefixed permit numbers stay rejected. */
+const ARLINGTON_SCOPE_ENTRY = /^arlington-accela:([A-Za-z0-9]{4,12}-[A-Za-z0-9]{4,12}-[A-Za-z0-9]{4,12}\|[A-Za-z][A-Za-z ]{0,40})$/;
+
+function scopeEntryAccepted(entry) {
+  if (ARLINGTON_SCOPE_ENTRY.test(entry)) return true;
+  const m = SCOPE_ENTRY.exec(entry);
+  return Boolean(m && (!m[1] || ADAPTERS[m[1]]));
+}
 
 /**
  * The worker filter for one adapter: null when the worker is not narrowed, else that adapter's ids
@@ -62,6 +71,8 @@ const SCOPE_ENTRY = /^(?:([a-z0-9][a-z0-9-]{1,40}):)?([0-9]{1,12})$/;
 function scopeForAdapter(entries, adapterKey) {
   if (!entries) return null;
   return entries.flatMap((e) => {
+    const arlington = ARLINGTON_SCOPE_ENTRY.exec(e);
+    if (arlington) return adapterKey === ARLINGTON_KEY ? [arlington[1]] : [];
     const m = SCOPE_ENTRY.exec(e);
     return m && (m[1] || DC_KEY) === adapterKey ? [m[2]] : [];
   });
@@ -93,7 +104,7 @@ function startupCheck(env) {
   if (!env.PORTAL_CREDENTIALS_ENCRYPTION_KEY) return { ok: false, reason: "PORTAL_CREDENTIALS_ENCRYPTION_KEY missing" };
   if (!["json", "deep"].includes(syncMode(env))) return { ok: false, reason: `unknown PERMIT_SYNC_MODE ${env.PERMIT_SYNC_MODE}` };
   const scope = workerScope(env);
-  if (scope && !scope.every((e) => { const m = SCOPE_ENTRY.exec(e); return m && (!m[1] || ADAPTERS[m[1]]); })) {
+  if (scope && !scope.every(scopeEntryAccepted)) {
     return { ok: false, reason: "PERMIT_SYNC_ONLY_PORTAL_RECORD_IDS must be numeric DC ProjectIDs or <adapter_key>:<ProjectID>" };
   }
   for (const k of ["PERMIT_SYNC_DEEP_MAX_FILES", "PERMIT_SYNC_DEEP_MAX_BYTES", "PERMIT_SYNC_LEASE_TTL_SECONDS", "PERMIT_SYNC_IDLE_MS",
@@ -123,6 +134,12 @@ const ADAPTERS = Object.freeze({
   [DC_KEY]: Object.freeze({ portal: "dc", createAdapter: createDcAdapter, tenant: null }),
   [MONTGOMERY_KEY]: Object.freeze({ portal: "montgomery", createAdapter: createMontgomeryAdapter, tenant: MONTGOMERY }),
   [PGC_KEY]: Object.freeze({ portal: "pgc", createAdapter: createPgcAdapter, tenant: PGC }),
+  [ARLINGTON_KEY]: Object.freeze({
+    portal: "arlington",
+    createAdapter: createArlingtonAdapter,
+    tenant: null,
+    credentialColumns: "portal_username, portal_password, login_url",
+  }),
 });
 
 /**
@@ -303,13 +320,13 @@ function commentDownstreamAfterPermit({ pipeline, repo }) {
 
 /**
  * @param {{ supabase: any, env?: NodeJS.ProcessEnv, launchContext: Function, createTransport?: Function,
- *   createMontgomeryTransport?: Function, createPgcTransport?: Function, log?: Function, lock?: Function, loadDcDeep?: Function,
+ *   createMontgomeryTransport?: Function, createPgcTransport?: Function, createArlingtonTransport?: Function, log?: Function, lock?: Function, loadDcDeep?: Function,
  *   createDeepPass?: Function, pipeline?: object|null, repo?: object|null, scope?: string[]|null }} deps
  *   `repo` is optional and only used by tests; production reads links through the deep repo.
  *   `scope` is the worker filter (workerScope); a job of an adapter it names nothing for is handed back.
  */
 function buildOpenAdapter({
-  supabase, env = process.env, launchContext, createTransport = createDcLiveTransport, createMontgomeryTransport = null, createPgcTransport = null, log = () => {},
+  supabase, env = process.env, launchContext, createTransport = createDcLiveTransport, createMontgomeryTransport = null, createPgcTransport = null, createArlingtonTransport = null, log = () => {},
   lock = deferWhileManualScrape, loadDcDeep = null, createDeepPass = null, pipeline = null, repo = null, scope = null,
 }) {
   const mode = syncMode(env);
@@ -325,7 +342,7 @@ function buildOpenAdapter({
       throw new DeferredError(`this worker is limited to other adapters' permits; ${job.adapter_key} deferred`, "deferred_worker_scope", 600);
     }
     const downstream = downstreamFor(job.adapter_key);
-    const columns = reg.tenant ? "portal_username, portal_password, login_url" : "portal_username, portal_password";
+    const columns = reg.credentialColumns || (reg.tenant ? "portal_username, portal_password, login_url" : "portal_username, portal_password");
     const cred = await supabase.from("portal_credentials").select(columns).eq("id", job.credential_id).single();
     if (cred.error || !cred.data) throw new AuthError("credential not found");
     if (!looksLikeEncryptedEnvelope(cred.data.portal_password)) throw new AuthError("credential is not encrypted");
@@ -341,6 +358,9 @@ function buildOpenAdapter({
     await lock({ supabase, username, portal: reg.portal });
     const accountDownload = typeof settings.account_download === "boolean" ? settings.account_download : null;
 
+    if (job.adapter_key === ARLINGTON_KEY) {
+      return openArlington({ job, username, password, loginUrl: cred.data.login_url, downstream });
+    }
     if (job.adapter_key === PGC_KEY) {
       return openPgc({ job, reg, username, password, loginUrl: pgcLoginUrl(cred.data.login_url), accountDownload, downstream });
     }
@@ -442,6 +462,49 @@ function buildOpenAdapter({
         pipeline, username, credentialId: job.credential_id, log, env,
       });
       return { adapter: reg.createAdapter({ transport: deep.wrapTransport(transport), accountDownload }), afterPermit: deep.afterPermit, close: () => transport.close() };
+    } catch (err) {
+      await transport.close().catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
+   * Arlington Accela + ePlan. File bodies use the same private bucket and capture records as the deep pass.
+   * The older durable Arlington worker is not started.
+   */
+  async function openArlington({ job, username, password, loginUrl, downstream }) {
+    const { arlingtonLoginUrl } = require("./adapters/arlington-accela/live-transport");
+    const { cooldownRemaining, loadPriorCheckpoint } = require("./adapters/arlington-accela/resume");
+    const prior = await loadPriorCheckpoint(supabase, job.credential_id);
+    const waitMs = Math.max(cooldownRemaining(job && job.checkpoint), cooldownRemaining(prior));
+    if (waitMs > 0) {
+      throw new RateLimitedError("Arlington portal cooldown has not elapsed", Math.ceil(waitMs / 1000));
+    }
+    const forceDiscovery = String(env.PERMIT_SYNC_ARLINGTON_FORCE_DISCOVERY || "") === "true";
+    const alreadyDiscovered = job && job.checkpoint && Array.isArray(job.checkpoint.discovered) && job.checkpoint.discovered.length > 0;
+    const catalog = forceDiscovery || alreadyDiscovered ? null : prior;
+    const make = createArlingtonTransport || require("./adapters/arlington-accela/live-transport").createArlingtonLiveTransport;
+    const transport = await make({ launchContext, username, password, loginUrl: arlingtonLoginUrl(loginUrl), env, log });
+    try {
+      const { createArlingtonFileCapture } = require("./adapters/arlington-accela/capture");
+      const { supabaseDeepRepo, supabaseDeepStorage } = require("./deep/repo");
+      const capture = createArlingtonFileCapture({
+        transport,
+        repo: repo || supabaseDeepRepo(supabase, { adapterKey: job.adapter_key }),
+        storage: supabaseDeepStorage(supabase),
+        env,
+      });
+      return {
+        adapter: createArlingtonAdapter({ transport, catalog }),
+        afterPermit: async (ctx) => {
+          const files = await capture(ctx);
+          const followed = downstream ? await downstream(ctx) : null;
+          const extra = { ...files };
+          for (const [k, v] of Object.entries(followed || {})) if (typeof v === "number") extra[k] = (extra[k] || 0) + v;
+          return extra;
+        },
+        close: () => transport.close(),
+      };
     } catch (err) {
       await transport.close().catch(() => {});
       throw err;

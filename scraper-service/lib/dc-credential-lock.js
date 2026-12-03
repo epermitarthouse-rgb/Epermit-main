@@ -2,7 +2,7 @@
 
 /**
  * One portal login at a time across the manual scraper and the automated permit-sync worker (D-061), per portal
- * (DC; Montgomery County MD; Prince George's County ePlans). Uses existing tables only:
+ * (DC; Montgomery County MD; Prince George's County ePlans; Arlington County Accela). Uses existing tables only:
  *   - automated side: permit_sync_jobs (status 'running' with an unexpired lease)
  *   - manual side:    scrape_jobs (queued/running with a heartbeat in the last FRESH_SCRAPE_MS)
  * "Same login" = any portal_credentials row with that portal's jurisdiction and the same portal_username.
@@ -33,6 +33,12 @@ const PORTALS = Object.freeze({
     subtype: "pgc-eplan",
     hosts: Object.freeze(["eplans.princegeorgescountymd.gov"]),
   }),
+  arlington: Object.freeze({
+    credentialJurisdiction: /arlington/i,
+    scrapeJurisdiction: (q) => q.ilike("jurisdiction", "%arlington%"),
+    subtype: "arlington-accela",
+    hosts: Object.freeze(["prd-ermsaccela-az.arlingtonva.us"]),
+  }),
 });
 
 function portalConfig(portal = "dc") {
@@ -45,10 +51,12 @@ function isDcJurisdiction(jurisdiction) {
   return DC_JURISDICTION.test(String(jurisdiction || ""));
 }
 
-/** The lock portal ("dc" | "montgomery" | "pgc") a login URL belongs to, or null. */
+/** The lock portal ("dc" | "montgomery" | "pgc" | "arlington") a login URL belongs to, or null. */
 function portalForUrl(url) {
   try {
-    const host = new URL(String(url)).hostname.toLowerCase();
+    const u = new URL(String(url));
+    const host = u.hostname.toLowerCase();
+    if (host === "aca-prod.accela.com" && /\/ARLINGTONCO(\/|$)/i.test(u.pathname)) return "arlington";
     return Object.keys(PORTALS).find((k) => PORTALS[k].hosts.includes(host)) || null;
   } catch (_) {
     return null;

@@ -97,10 +97,11 @@ function supabaseDeepRepo(client, { adapterKey } = {}) {
 function supabaseDeepStorage(client, bucket = BUCKET) {
   return {
     /** body = fileDigest(localPath) */
-    async put(objectPath, { buf, sha256, size }, contentType) {
-      const { error } = await client.storage.from(bucket).upload(objectPath, buf, { contentType, upsert: true });
-      if (error) throw new Error(`storage upload: ${error.message}`);
-      return { bucket, path: objectPath, sha256, size, contentType };
+    async put(objectPath, body, contentType) {
+      const payload = body.buf || fs.readFileSync(body.path);
+      const { error } = await client.storage.from(bucket).upload(objectPath, payload, { contentType, upsert: true });
+      if (error) throw new Error(`storage upload: ${error.message || error.error || error.statusCode || error.status || "empty"}`);
+      return { bucket, path: objectPath, sha256: body.sha256, size: body.size || payload.length, contentType };
     },
     /** Removes an object this pass uploaded and nothing references (report renders, D-087). */
     async remove(objectPath) {

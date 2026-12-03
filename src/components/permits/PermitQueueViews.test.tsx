@@ -110,6 +110,73 @@ describe("Permit Queue detail", () => {
     assert.match(status, /Intake review/);
   });
 
+  it("Arlington uses the portal's names, groups and folders inside the same tabs", () => {
+    const dc = render(createElement(PermitQueueDetailView, { detail: detail(), isAdmin: false }));
+    assert.match(dc, />Tasks</);
+    assert.match(dc, />Workflows</);
+    assert.doesNotMatch(dc, />Processing Status</);
+    const base = detail();
+    const arlington = detail({
+      permit: { ...base.permit, adapter_key: "arlington-accela", jurisdiction: "Arlington County", permit_number: "CTBO26-01812", status_raw: "Finaled", portal_record_id: "26REC-00000-009BF|Building" },
+      tasks: [
+        { id: "t1", name: "Revisions Required", workflow_portal_id: "Final Review", group_name: "OnBase Plan Review", status: "Revisions Required" },
+        { id: "t2", name: "Final Building", workflow_portal_id: "Inspections", group_name: "Inspection", status: "Finaled" },
+      ],
+      workflows: [{ id: "w1", name: "Final Review", state: "Previously active" }],
+      comments: [{ id: "c1", ref_number: null, comment_type: "CB-1", portal_comment_key: "CB-1", cycle: 1, department: "Review Comments", status: "Open", body: "Open comment" }],
+      folders: [
+        { id: "e", portal_folder_id: "eplan", name: "ePlan Review" },
+        { id: "p", portal_folder_id: "eplan:plans", name: "Plans & Documents", parent_portal_folder_id: "eplan" },
+        { id: "s", portal_folder_id: "eplan:plans:supporting-documents", name: "Supporting Documents", parent_portal_folder_id: "eplan:plans" },
+        { id: "m", portal_folder_id: "eplan:results", name: "Review Results & Mark-ups", parent_portal_folder_id: "eplan" },
+        { id: "a", portal_folder_id: "eplan:approved", name: "Approved Documents", parent_portal_folder_id: "eplan" },
+      ],
+      documents: [
+        { id: "d1", portal_file_id: "eplan:2831043", portal_folder_id: "eplan:approved", file_name: "Review Results Letter", download_permitted: true, download_status: "stored", storage_path: "p/files/letter.pdf" },
+        { id: "d2", portal_file_id: "listed", portal_folder_id: "eplan:plans:supporting-documents", file_name: "CO_Commercial_Report.pdf", download_permitted: false, download_status: "not_permitted" },
+      ],
+      snapshots: [
+        { id: "s1", section: "status", source_kind: "html", captured_at: "2026-11-11T03:40:00Z", payload: { header: { statusRaw: "Finaled", expirationRaw: "05/03/2027", reviewType: "116", module: "Building" } } },
+        { id: "s2", section: "info", source_kind: "html", captured_at: "2026-11-11T03:40:00Z", payload: { groups: [
+          { title: "Record Details", fields: [{ label: "Address", value: "4300 WILSON BLVD 220" }] },
+          { title: "Related Records", rows: [{ permitNumber: "COFO26-00417", module: "Zoning", statusRaw: "Finaled" }] },
+          { title: "Project Information", fields: [{ label: "ePlan Status", value: "Permit Issued" }] },
+        ] } },
+      ],
+    });
+    const tasks = render(createElement(PermitQueueDetailView, { detail: arlington, isAdmin: false }));
+    assert.match(tasks, />Processing Status</);
+    assert.match(tasks, /Documents \(2\)/);
+    assert.match(tasks, />Record Status</);
+    assert.match(tasks, />Record Details</);
+    assert.match(tasks, /Review Comments \(1\)/);
+    assert.match(tasks, /Final Review/);
+    assert.match(tasks, /Inspections/);
+    assert.match(tasks, /Final Building/);
+    assert.match(tasks, />Stages</);
+    assert.match(tasks, /Previously active/);
+    assert.doesNotMatch(tasks, />Workflows</);
+    const status = render(createElement(PermitQueueDetailView, { detail: arlington, isAdmin: false, defaultTab: "status" }));
+    assert.match(status, /Finaled/);
+    assert.match(status, /05\/03\/2027/);
+    assert.match(status, /116/);
+    assert.doesNotMatch(status, /Project status/);
+    const info = render(createElement(PermitQueueDetailView, { detail: arlington, isAdmin: false, defaultTab: "info" }));
+    assert.match(info, /Related Records/);
+    assert.match(info, /COFO26-00417/);
+    assert.match(info, /ePlan Status/);
+    assert.match(info, /Permit Issued/);
+    assert.match(info, /4300 WILSON BLVD 220/);
+    const files = render(createElement(PermitQueueDetailView, { detail: arlington, isAdmin: false, defaultTab: "files" }));
+    assert.match(files, /Approved Documents/);
+    assert.match(files, /Supporting Documents/);
+    assert.match(files, /Review Results &amp; Mark-ups/);
+    assert.match(files, /Not downloadable on portal/);
+    const reviews = render(createElement(PermitQueueDetailView, { detail: arlington, isAdmin: false, defaultTab: "reviews" }));
+    assert.match(reviews, /CB-1/);
+    assert.match(reviews, /Open comment/);
+  });
+
   it("Files and Reports pills count stored content; a failed read keeps the read status", () => {
     const doc = (id: string, over: Row = {}): Row => ({ id, portal_file_id: id, portal_folder_id: "9", file_name: `${id}.pdf`, download_permitted: true, download_status: "pending", ...over });
     const docs = [

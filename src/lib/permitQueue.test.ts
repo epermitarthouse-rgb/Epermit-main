@@ -21,6 +21,7 @@ import {
   filterQueueRows,
   groupFileVersions,
   groupReviews,
+  isUnresolved,
   paginate,
   permitQueuePath,
   queueSourceOptions,
@@ -123,6 +124,15 @@ describe('permit queue list helpers', () => {
     assert.ok(withEmpty.some((o) => o.value === "pgc-eplan::Prince George's County ePlan"));
     const notDuplicated = queueSourceOptions(rows, [{ adapter_key: 'dc-projectdox', jurisdiction: 'Washington DC - ProjectDox' }]);
     assert.equal(notDuplicated.filter((o) => o.value.startsWith('dc-projectdox::')).length, 1);
+  });
+
+  it('counts Arlington Open comments as unresolved and leaves Resolved alone', () => {
+    assert.equal(isUnresolved('Open'), true);
+    assert.equal(isUnresolved('VOID Open'), true);
+    assert.equal(isUnresolved('Resolved'), false);
+    assert.equal(isUnresolved('Not Met'), true);
+    assert.equal(isUnresolved('Unresolved'), true);
+    assert.equal(isUnresolved('Accepted'), false);
   });
 
   it('paginates and clamps the page number', () => {

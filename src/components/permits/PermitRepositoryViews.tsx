@@ -23,6 +23,17 @@ export function formatTimestamp(value: unknown): string {
   return Number.isNaN(d.getTime()) ? "—" : format(d, "MMM d, yyyy h:mm a");
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A portal calendar date is stored at UTC midnight. Show that date, without the local clock time. */
+export function formatPortalDate(value: unknown): string {
+  if (!value) return "—";
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:T00:00:00(?:\.0+)?(?:Z|\+00(?::00)?)?)?$/.exec(String(value));
+  const month = match ? MONTHS[Number(match[2]) - 1] : "";
+  if (!match || !month) return formatTimestamp(value);
+  return `${month} ${Number(match[3])}, ${match[1]}`;
+}
+
 const FRESHNESS: Record<Freshness, { tone: StatusTone; label: string }> = {
   fresh: { tone: "good", label: "Fresh" },
   stale: { tone: "warn", label: "Stale" },

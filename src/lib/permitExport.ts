@@ -2,11 +2,15 @@ import { strToU8, zipSync } from 'fflate';
 import {
   assertPermitExportAllowed,
   listExportPermits,
+  currentRows,
   loadPermitExportBundles,
   type PermitExportBundle,
 } from '@/lib/centralPermits';
 import {
-  DC_SECTION_SOURCES,
+  ARLINGTON_ADAPTER_KEY,
+  ARLINGTON_DOCUMENTS_NOTE,
+  ARLINGTON_REPORTS_NOTE,
+  sectionSources,
   DOCUMENTS_NOTE,
   EXTRACTION_STATUS_LABEL,
   REPORTS_NOTE,
@@ -48,15 +52,15 @@ function sectionRowCounts(section: PermitSection, b: PermitExportBundle): Record
     case 'info':
       return { info_fields: infoFieldCount(latestSnapshot(b.snapshots, 'info')?.payload) };
     case 'tasks':
-      return { permit_tasks: b.tasks.length };
+      return { permit_tasks: currentRows(b.tasks).length };
     case 'workflows':
-      return { permit_workflows: b.workflows.length };
+      return { permit_workflows: currentRows(b.workflows).length };
     case 'reviews':
-      return { permit_review_comments: b.review_comments.length, permit_review_responses: b.review_responses.length };
+      return { permit_review_comments: currentRows(b.review_comments).length, permit_review_responses: currentRows(b.review_responses).length };
     case 'files':
-      return { permit_document_folders: b.document_folders.length, permit_documents: b.documents.length };
+      return { permit_document_folders: currentRows(b.document_folders).length, permit_documents: currentRows(b.documents).length };
     case 'reports':
-      return { permit_reports: b.reports.length };
+      return { permit_reports: currentRows(b.reports).length };
   }
 }
 
@@ -97,7 +101,7 @@ export function buildExportSections(b: PermitExportBundle): Record<PermitSection
       reason: cls.reason,
       db_status: (val('status') as string | null) ?? null,
       source_kind: (val('source_kind') as string | null) ?? (latest?.source_kind as string | undefined) ?? null,
-      source_routes: DC_SECTION_SOURCES[section],
+      source_routes: sectionSources(b.permit?.adapter_key)[section],
       item_count: (val('item_count') as number | null) ?? null,
       last_attempt_at: (val('last_attempt_at') as string | null) ?? null,
       last_ok_at: (val('last_ok_at') as string | null) ?? null,
@@ -119,13 +123,13 @@ export function bundleCounts(b: PermitExportBundle): Record<string, number> {
     section_states: b.section_states.length,
     snapshots: b.snapshots.length,
     changes: b.changes.length,
-    workflows: b.workflows.length,
-    tasks: b.tasks.length,
-    review_comments: b.review_comments.length,
-    review_responses: b.review_responses.length,
-    document_folders: b.document_folders.length,
-    documents: b.documents.length,
-    reports: b.reports.length,
+    workflows: currentRows(b.workflows).length,
+    tasks: currentRows(b.tasks).length,
+    review_comments: currentRows(b.review_comments).length,
+    review_responses: currentRows(b.review_responses).length,
+    document_folders: currentRows(b.document_folders).length,
+    documents: currentRows(b.documents).length,
+    reports: currentRows(b.reports).length,
     source_links: b.source_links.length,
   };
 }
@@ -142,7 +146,7 @@ function pick(row: Row, cols: string[]): Row {
 export function buildPermitExport(b: PermitExportBundle, exportedAt: Date): Row {
   const p = b.permit;
   const sections = buildExportSections(b);
-  const storedBinaries = b.documents.filter((d) => d.download_status === 'stored').length;
+  const storedBinaries = currentRows(b.documents).filter((d) => d.download_status === 'stored').length;
   const statusSnap = latestSnapshot(b.snapshots, 'status');
   const infoSnap = latestSnapshot(b.snapshots, 'info');
   const runIds = [...new Set(b.snapshots.map((s) => s.run_id).filter(Boolean).map(String))].sort();
@@ -154,7 +158,7 @@ export function buildPermitExport(b: PermitExportBundle, exportedAt: Date): Row 
       adapter_key: p.adapter_key ?? null,
       jurisdiction: p.jurisdiction ?? null,
       portal_record_id: p.portal_record_id ?? null,
-      portal_page_url: dcProjectPageUrl(p.portal_record_id),
+      portal_page_url: String(p.adapter_key) === ARLINGTON_ADAPTER_KEY ? null : dcProjectPageUrl(p.portal_record_id),
       first_seen_at: p.first_seen_at ?? null,
       last_seen_at: p.last_seen_at ?? null,
       last_synced_at: p.last_synced_at ?? null,
@@ -177,30 +181,31 @@ export function buildPermitExport(b: PermitExportBundle, exportedAt: Date): Row 
         latest_snapshot_id: infoSnap ? String(infoSnap.id) : null,
         portal_fields: infoSnap?.payload ?? null,
       },
-      tasks: { export_status: sections.tasks.export_status, rows: cleanAll(b.tasks) },
+      tasks: { export_status: sections.tasks.export_status, rows: cleanAll(currentRows(b.tasks)), removed_kept_as_history: b.tasks.length - currentRows(b.tasks).length },
       workflows: {
         export_status: sections.workflows.export_status,
-        rows: cleanAll(b.workflows),
+        rows: cleanAll(currentRows(b.workflows)),
         review_steps_from_status: statusSubWorkflows(statusSnap?.payload),
       },
       reviews: {
         export_status: sections.reviews.export_status,
-        comments: cleanAll(b.review_comments),
-        responses: cleanAll(b.review_responses),
+        comments: cleanAll(currentRows(b.review_comments)),
+        responses: cleanAll(currentRows(b.review_responses)),
       },
       files: {
         export_status: sections.files.export_status,
         binaries_captured: storedBinaries > 0,
         stored_binary_count: storedBinaries,
-        note: storedBinaries > 0 ? `${storedBinaries} document binaries are stored; the rest are metadata only.` : DOCUMENTS_NOTE,
-        folders: cleanAll(b.document_folders),
-        documents: cleanAll(b.documents),
+        note: storedBinaries > 0 ? `${storedBinaries} document binaries are stored; the rest are metadata only.` : String(p.adapter_key) === ARLINGTON_ADAPTER_KEY ? ARLINGTON_DOCUMENTS_NOTE : DOCUMENTS_NOTE,
+        folders: cleanAll(currentRows(b.document_folders)),
+        documents: cleanAll(currentRows(b.documents)),
+        removed_kept_as_history: b.documents.length - currentRows(b.documents).length,
       },
       reports: {
         export_status: sections.reports.export_status,
         content_captured: false,
-        note: REPORTS_NOTE,
-        rows: cleanAll(b.reports),
+        note: String(p.adapter_key) === ARLINGTON_ADAPTER_KEY ? ARLINGTON_REPORTS_NOTE : REPORTS_NOTE,
+        rows: cleanAll(currentRows(b.reports)),
       },
     },
     section_states: cleanAll(b.section_states),
@@ -251,14 +256,14 @@ export function completenessRow(b: PermitExportBundle): Record<(typeof COMPLETEN
     portal_status: b.permit.status_raw ?? b.permit.status,
     status_sub_workflows: sections.status.rows.sub_workflows,
     info_fields: sections.info.rows.info_fields,
-    tasks_rows: b.tasks.length,
-    workflows_rows: b.workflows.length,
-    review_comments: b.review_comments.length,
-    review_responses: b.review_responses.length,
-    folders: b.document_folders.length,
-    documents: b.documents.length,
-    document_binaries_stored: b.documents.filter((d) => d.download_status === 'stored').length,
-    reports_rows: b.reports.length,
+    tasks_rows: currentRows(b.tasks).length,
+    workflows_rows: currentRows(b.workflows).length,
+    review_comments: currentRows(b.review_comments).length,
+    review_responses: currentRows(b.review_responses).length,
+    folders: currentRows(b.document_folders).length,
+    documents: currentRows(b.documents).length,
+    document_binaries_stored: currentRows(b.documents).filter((d) => d.download_status === 'stored').length,
+    reports_rows: currentRows(b.reports).length,
     section_states: b.section_states.length,
     snapshots: b.snapshots.length,
     changes: b.changes.length,

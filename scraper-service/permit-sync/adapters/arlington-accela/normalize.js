@@ -1,0 +1,249 @@
+"use strict";
+
+/**
+ * Arlington Accela + ePlan → the same permit tables DC, Montgomery, and Prince George's use.
+ * Official status is the Accela header only. ePlan status, a workflow child, and a review
+ * decision never become the permit status. File identity is the store plus the portal id
+ * (plandocid or the attachment event target), never the generated download filename.
+ */
+
+const { keyedItem } = require("../../core/canonical");
+const { accelaDate, dateForKind } = require("./dates");
+
+const ADAPTER_KEY = "arlington-accela";
+const JURISDICTION = "Arlington County";
+const MODULES = Object.freeze(["Building", "Zoning"]);
+
+const STATUS_MAP = Object.freeze({
+  finaled: "finaled",
+  "issued awaiting insp": "issued",
+  "issued awaiting inspection": "issued",
+  issued: "issued",
+  expired: "expired",
+  withdrawn: "withdrawn",
+  approved: "approved",
+  "awaiting final inspection": "inspection",
+});
+
+function str(v) {
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim();
+  return s || null;
+}
+
+function mapStatus(raw) {
+  const s = str(raw);
+  if (!s) return null;
+  const key = s.toLowerCase().replace(/\s+/g, " ");
+  if (STATUS_MAP[key]) return STATUS_MAP[key];
+  if (/^issued\b/.test(key)) return "issued";
+  return "other";
+}
+
+function portalRecordId(row) {
+  const cap1 = str(row.cap1);
+  const cap2 = str(row.cap2);
+  const cap3 = str(row.cap3);
+  const module = str(row.module);
+  if (!cap1 || !cap2 || !cap3 || !module) return null;
+  return `${cap1}-${cap2}-${cap3}|${module}`;
+}
+
+function parsePortalRecordId(id) {
+  const m = /^([A-Za-z0-9]{4,12})-([A-Za-z0-9]{4,12})-([A-Za-z0-9]{4,12})\|([A-Za-z][A-Za-z ]{0,40})$/.exec(String(id || ""));
+  if (!m) return null;
+  return { cap1: m[1], cap2: m[2], cap3: m[3], module: m[4] };
+}
+
+function normalizePermitNumber(v) {
+  const s = str(v);
+  return s ? s.toUpperCase().replace(/[^A-Z0-9]/g, "") : null;
+}
+
+function discoveryRecord(row) {
+  const id = portalRecordId(row);
+  if (!id) throw new Error(`record ${row.permitNumber || "?"} has no cap id and module`);
+  if (row.draft || /\d{2}TMP-/i.test(String(row.permitNumber || ""))) throw new Error("draft");
+  return {
+    portal_record_id: id,
+    fields: {
+      jurisdiction: JURISDICTION,
+      permit_number: str(row.permitNumber),
+      permit_number_normalized: normalizePermitNumber(row.permitNumber),
+      status: mapStatus(row.statusRaw),
+      status_raw: str(row.statusRaw),
+      description: str(row.description),
+      address: str(row.address),
+    },
+  };
+}
+
+/** Accela header only. */
+function statusFields(header) {
+  const h = header || {};
+  const number = str(h.permitNumber);
+  return {
+    status: mapStatus(h.statusRaw),
+    status_raw: str(h.statusRaw),
+    review_type: str(h.reviewType),
+    project_end_date: accelaDate(h.expirationRaw),
+    ...(number ? {
+      permit_number: number,
+      permit_number_normalized: normalizePermitNumber(number),
+    } : {}),
+    summary: {
+      source: "accela_header",
+      module: str(h.module),
+      expiration: accelaDate(h.expirationRaw),
+    },
+  };
+}
+
+function infoFields(rows) {
+  const byLabel = new Map((rows || []).filter((r) => r && r.label && !/phone|e-?mail|fax/i.test(r.label)).map((r) => [r.label.toLowerCase(), str(r.value)]));
+  const pick = (...labels) => {
+    for (const label of labels) {
+      const v = byLabel.get(label.toLowerCase());
+      if (v) return v;
+    }
+    return null;
+  };
+  const address = pick("Address", "Project Address", "Work Location");
+  const menuDescription = /^(?:processing status|related records|record details|record info|attachments|inspections|plan review|payments|fees|more details|create amendment)(?:\s*,\s*(?:processing status|related records|record details|record info|attachments|inspections|plan review|payments|fees|more details|create amendment))*$/i;
+  const description = ["Description", "Project Description", "Work Description", "Plan Review Project Name"]
+    .map((label) => byLabel.get(label.toLowerCase()))
+    .find((value) => value && !menuDescription.test(value)) || null;
+  return {
+    address: address && /\b(?:BLVD|ST|AVE|RD|DR|WAY|LN|CT|PL|PKWY|ROAD|STREET|DRIVE|BOULEVARD)\b/i.test(address) ? address : null,
+    description,
+    title: pick("Record Type", "Application Name", "Project Name"),
+    owner_org: pick("Owner", "Owner Name"),
+    contact_org: pick("Licensed Professional", "Contractor"),
+  };
+}
+
+function workflowItems(stages) {
+  return (stages || []).map((stage) => keyedItem(stage.name, {
+    name: str(stage.name),
+    subtype: "Processing Status",
+    state: stage.previouslyActive ? "Previously active" : stage.complete ? "Complete" : "Listed",
+    current_activity: stage.previouslyActive ? "Previously active" : stage.complete ? "Complete" : null,
+    coordinator_group: null,
+  }));
+}
+
+function taskItems(stages) {
+  const out = [];
+  for (const stage of stages || []) {
+    for (const child of stage.children || []) {
+      const due = accelaDate(child.dueRaw);
+      out.push(keyedItem([stage.name, child.status, child.statusDateRaw || "", child.index].join("|"), {
+        workflow_portal_id: str(stage.name),
+        name: str(child.status) || str(stage.name),
+        group_name: str(child.assignee),
+        status: str(child.status),
+        due_at: due,
+        started_at: accelaDate(child.statusDateRaw),
+      }));
+    }
+  }
+  return out;
+}
+
+function inspectionItems(rows) {
+  return (rows || []).map((row, index) => keyedItem(row.inspectionId ? `Inspections|${row.inspectionId}` : ["Inspections", row.name, row.status, row.dateRaw || "", index].join("|"), {
+    workflow_portal_id: "Inspections",
+    name: str(row.name),
+    group_name: "Inspection",
+    status: str(row.status || row.result),
+    started_at: accelaDate(row.dateRaw),
+    due_at: null,
+  }));
+}
+
+/** ePlan project fields keep their names, except a status, which is not the Accela record status. */
+function projectInfoFields(rows) {
+  return (rows || []).filter((row) => row && row.label && !/phone|e-?mail|fax/i.test(row.label)).map((row) => (
+    /status/i.test(row.label) ? { label: `ePlan ${row.label.replace(/:$/, "")}`, value: str(row.value) } : { label: row.label, value: str(row.value) }
+  )).filter((row) => row.value);
+}
+
+function reviewItems(rows) {
+  return (rows || []).map((row) => keyedItem(row.id, {
+    ref_number: null,
+    department: str(row.department) || "Review Comments",
+    reviewer_name: null,
+    reviewer_role: null,
+    cycle: row.cycle === null || row.cycle === undefined || row.cycle === "" ? null : Number(row.cycle),
+    status: str(row.status),
+    comment_type: str(row.id),
+    body: str(row.body),
+    file_name: str(row.fileName),
+    reviewed_at: accelaDate(row.reviewedRaw),
+    source_kind: "html",
+  }));
+}
+
+function sizeBytes(text) {
+  const s = str(text);
+  if (!s) return null;
+  const plain = /^(\d[\d,]*)$/.exec(s);
+  if (plain) return Number(plain[1].replace(/,/g, ""));
+  const unit = /^([\d.]+)\s*([KMG]B)$/i.exec(s);
+  if (!unit) return null;
+  const n = Number(unit[1]);
+  const scale = { KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 }[unit[2].toUpperCase()];
+  return Number.isFinite(n) && scale ? Math.round(n * scale) : null;
+}
+
+/**
+ * @param {{ folders?: Array<object>, documents?: Array<object> }} input
+ * A document without a Download control is kept and is not downloadable.
+ */
+function fileItems(input) {
+  const folders = [];
+  const documents = [];
+  for (const folder of (input && input.folders) || []) {
+    folders.push(keyedItem(folder.key, {
+      name: str(folder.name),
+      parent_portal_folder_id: str(folder.parent),
+      files_count: Number.isInteger(folder.filesCount) ? folder.filesCount : null,
+      download_permitted: folder.downloadable === true ? true : folder.downloadable === false ? false : null,
+    }));
+  }
+  for (const doc of (input && input.documents) || []) {
+    const key = str(doc.portalFileId);
+    if (!key) throw new Error("arlington file has no portal id");
+    documents.push(keyedItem(key, {
+      version: Number.isInteger(doc.revision) ? doc.revision : null,
+      portal_folder_id: str(doc.folderKey),
+      folder_name: str(doc.folderName),
+      file_name: str(doc.name),
+      original_file_name: str(doc.name),
+      file_status: str(doc.kind),
+      size_bytes: Number.isInteger(doc.sizeBytes) ? doc.sizeBytes : sizeBytes(doc.sizeText),
+      uploaded_at: dateForKind(doc.rawDate, doc.dateKind),
+      download_permitted: doc.downloadable === true,
+    }));
+  }
+  return { folders, documents };
+}
+
+module.exports = {
+  ADAPTER_KEY,
+  JURISDICTION,
+  MODULES,
+  mapStatus,
+  portalRecordId,
+  parsePortalRecordId,
+  discoveryRecord,
+  statusFields,
+  infoFields,
+  workflowItems,
+  taskItems,
+  inspectionItems,
+  projectInfoFields,
+  reviewItems,
+  fileItems,
+  sizeBytes,
+};

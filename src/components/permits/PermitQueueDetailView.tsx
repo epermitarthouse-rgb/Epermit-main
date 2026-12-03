@@ -18,8 +18,8 @@ import { currentRows, type PermitDetail } from "@/lib/centralPermits";
 import { classifySectionState, sectionStateMap, type PermitSection } from "@/lib/permitSections";
 import {
   PERMIT_QUEUE_TABS,
-  PERMIT_QUEUE_TAB_LABELS,
   filesContentPill,
+  queueTabLabel,
   reportsContentPill,
   type ContentPill,
   type PermitQueueTab,
@@ -71,6 +71,8 @@ export function PermitQueueDetailView({
   reportsActions,
 }: PermitQueueDetailViewProps) {
   const p = d.permit;
+  const arlington = str(p.adapter_key) === "arlington-accela";
+  const tabLabel = (t: PermitQueueTab) => queueTabLabel(p.adapter_key, t);
   const states = sectionStateMap(d.sections);
   const state = (s: PermitSection) => states.get(s) ?? null;
   const counts: Partial<Record<PermitQueueTab, number>> = {
@@ -119,7 +121,7 @@ export function PermitQueueDetailView({
         <AlertBanner
           tone="warn"
           title="Some tabs are not fully captured"
-          detail={`${incomplete.map((t) => PERMIT_QUEUE_TAB_LABELS[t]).join(", ")}: see the status on each tab.`}
+          detail={`${incomplete.map((t) => tabLabel(t)).join(", ")}: see the status on each tab.`}
         />
       ) : null}
 
@@ -137,7 +139,7 @@ export function PermitQueueDetailView({
         <TabsList className="h-auto flex-wrap" data-permit-tabs>
           {PERMIT_QUEUE_TABS.map((t) => (
             <TabsTrigger key={t} value={t} className="gap-1" data-permit-tab={t}>
-              {PERMIT_QUEUE_TAB_LABELS[t]}
+              {tabLabel(t)}
               {counts[t] !== undefined ? ` (${counts[t]})` : ""}
             </TabsTrigger>
           ))}
@@ -146,11 +148,11 @@ export function PermitQueueDetailView({
         </TabsList>
         {PERMIT_QUEUE_TABS.map((t) => (
           <TabsContent key={t} value={t}>
-            <Panel title={PERMIT_QUEUE_TAB_LABELS[t]} action={tabPill(t)}>
+            <Panel title={tabLabel(t)} action={tabPill(t)}>
               {t === "tasks" ? (
                 <div className="space-y-6">
-                  <TasksSectionView tasks={d.tasks} state={state("tasks")} />
-                  <WorkflowsSectionView workflows={d.workflows} state={state("workflows")} snapshots={d.snapshots} part="workflows" />
+                  <TasksSectionView tasks={d.tasks} state={state("tasks")} grouped={arlington} />
+                  <WorkflowsSectionView workflows={d.workflows} state={state("workflows")} snapshots={d.snapshots} part="workflows" heading={arlington ? "Stages" : undefined} />
                 </div>
               ) : null}
               {t === "files" ? (

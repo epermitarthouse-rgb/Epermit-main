@@ -71,6 +71,39 @@ export const DOCUMENTS_NOTE = 'Metadata only. Document binaries were not capture
 export const REPORTS_NOTE =
   'Metadata only. The portal report list (report id, name, category) was captured; no report was opened, rendered or exported, so no report content is stored.';
 
+export const ARLINGTON_ADAPTER_KEY = 'arlington-accela';
+
+/** Where each section is read on Arlington Accela and ePlan. Official status is the Accela header only. */
+export const ARLINGTON_SECTION_SOURCES: Record<PermitSection, string[]> = {
+  status: ['Accela record header on CapDetail. ePlan status, workflow status, and review decisions are not the permit status.'],
+  info: [
+    'Accela Record Details. Phone numbers and email addresses are not stored.',
+    'Accela Related Records. The related permit is recorded and is not opened.',
+    'ePlan Project Information. An ePlan status is not the permit status.',
+  ],
+  tasks: [
+    'Accela Processing Status child rows, keyed by stage, status, status date, and row. Due 12/31/9999 is empty.',
+    'Accela Inspections.',
+  ],
+  workflows: ['Accela Processing Status stages, including Previously active.'],
+  reviews: ['Accela Review Comments when that tab exists. A review decision is not the permit status.'],
+  files: [
+    'ePlan Plans & Documents (Plan Set Documents and Supporting Documents)',
+    'ePlan Review Results & Mark-ups',
+    'ePlan Approved Documents',
+    'Accela Record Info Attachments',
+    'ePlan file body: InvokeDownloadDocument, PollDownloadDocument, then DocumentStream',
+  ],
+  reports: ['Arlington has no separate report catalog. Record-summary PDFs are files.'],
+};
+
+export function sectionSources(adapterKey: unknown): Record<PermitSection, string[]> {
+  return String(adapterKey ?? '') === ARLINGTON_ADAPTER_KEY ? ARLINGTON_SECTION_SOURCES : DC_SECTION_SOURCES;
+}
+
+export const ARLINGTON_DOCUMENTS_NOTE = 'File details are stored. A copy is stored only after the ePlan or Accela download succeeds. A row without a Download control is not fetched.';
+export const ARLINGTON_REPORTS_NOTE = 'Arlington has no report catalog. Record-summary PDFs are stored with the files.';
+
 export const DC_API_ORIGIN = 'https://washington-dc-us-projectdoxwebapi.avolvecloud.com';
 export const DC_UI_ORIGIN = 'https://session.planreview.dob.dc.gov';
 

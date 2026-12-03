@@ -1,0 +1,1391 @@
+"use strict";
+
+/**
+ * Signed-in Arlington session for the shared worker.
+ * ePlan is opened from the Accela Plan Review tab. A cold ePlan URL is not used.
+ * File bytes use download.js (Invoke, Poll, DocumentStream), one file at a time.
+ * The verification token is never put in an error message.
+ */
+
+const {
+  parseMyRecords, parseRecordHeader, parseInfoFields, parseProjectInformation, parseProcessingStatus, parseReviewComments,
+  parseEplanDocuments, parseAccelaAttachments, parseRelatedRecords, parseInspections, inspectionExpected, eplanPageState,
+} = require("./parse");
+const { parsePortalRecordId } = require("./normalize");
+const { decideRequest } = require("./guard");
+const { downloadEplanDocument } = require("./download");
+const { streamHttpToFile } = require("./stream");
+const { classifyPortalBody, isLoginPage, attachmentPostUrl } = require("./content");
+const fs = require("node:fs");
+const { AuthError, PortalChangedError, RateLimitedError, SafetyViolationError, SessionEndedError } = require("../../core/errors");
+const { challengeText, createAdaptivePace, limitFromStatus } = require("./pace");
+const { recordsNavigation } = require("./resume");
+
+function liftCommentRows(value, depth = 4) {
+  if (depth < 0 || value == null) return [];
+  if (Array.isArray(value)) return value.filter((row) => row && typeof row === "object");
+  if (typeof value !== "object") return [];
+  for (const key of ["comments", "Comments", "data", "Data", "Items", "items", "Results", "results", "Records", "records", "Rows", "rows", "value", "Value", "payload", "Payload"]) {
+    if (value[key] == null) continue;
+    const found = liftCommentRows(value[key], depth - 1);
+    if (found.length) return found;
+  }
+  return [];
+}
+
+const BASE = "https://aca-prod.accela.com/ARLINGTONCO";
+const RECORDS = `${BASE}/Cap/MyRecordsCap.aspx?TabName=Home&TabList=Home`;
+
+function arlingtonLoginUrl(raw) {
+  try {
+    const u = new URL(String(raw || ""));
+    if (u.protocol !== "https:") return null;
+    if (u.hostname.toLowerCase() !== "aca-prod.accela.com") return null;
+    if (!/\/ARLINGTONCO(\/|$)/i.test(u.pathname)) return null;
+    return u.toString();
+  } catch (_) {
+    return null;
+  }
+}
+
+function capUrl(id) {
+  const parsed = parsePortalRecordId(id);
+  if (!parsed) throw new PortalChangedError("permit id is not a cap id plus module");
+  const q = new URLSearchParams({
+    Module: parsed.module,
+    TabName: parsed.module,
+    capID1: parsed.cap1,
+    capID2: parsed.cap2,
+    capID3: parsed.cap3,
+    agencyCode: "ARLINGTONCO",
+    IsToShowInspection: "",
+  });
+  return `${BASE}/Cap/CapDetail.aspx?${q.toString()}`;
+}
+
+function readMs(env, name, fallback) {
+  const n = Number.parseInt(String((env && env[name]) || ""), 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+async function createArlingtonLiveTransport({ launchContext, username, password, loginUrl = null, log = () => {}, env = process.env }) {
+  if (!launchContext) throw new Error("launchContext is required");
+  const launched = await launchContext();
+  const page = await launched.context.newPage();
+  const pace = createAdaptivePace({
+    minIntervalMs: readMs(env, "PERMIT_SYNC_ARLINGTON_MIN_INTERVAL_MS", 1500),
+    maxIntervalMs: readMs(env, "PERMIT_SYNC_ARLINGTON_MAX_INTERVAL_MS", 20000),
+  });
+  log({ code: "pace", min_interval_ms: pace.interval() });
+  page.on("response", (res) => {
+    try {
+      const hit = limitFromStatus({
+        status: res.status(),
+        resourceType: res.request().resourceType(),
+        retryAfter: res.headers()["retry-after"],
+        url: res.url(),
+      });
+      if (hit) pace.hold(hit);
+      else if (res.status() === 503 && res.request().resourceType() === "document") pace.slowDown();
+    } catch (_) { /* a late response must not start another request */ }
+  });
+  await page.route("**/*", (route) => {
+    const req = route.request();
+    const verdict = decideRequest({ method: req.method(), url: req.url(), body: req.postData() || "" });
+    if (!verdict.allowed) {
+      let host = "bad";
+      try { host = new URL(req.url()).host; } catch (_) { /* leave host unlabeled */ }
+      log({ code: "blocked", rule: verdict.rule, host });
+      return route.abort("blockedbyclient");
+    }
+    return route.continue();
+  });
+
+  let downloading = false;
+  let focused = null;
+
+  function holdLimit(retryAfterSeconds = 1800) {
+    const err = pace.held() || new RateLimitedError("Cloudflare rate limited the portal session", retryAfterSeconds);
+    pace.hold(err);
+    return err;
+  }
+
+  async function assertSession({ allowLogin = false } = {}) {
+    if (pace.held()) throw pace.held();
+    const contexts = [page, ...page.frames()];
+    for (const ctx of contexts) {
+      let url = "";
+      try { url = ctx.url(); } catch (_) { url = ""; }
+      if (ctx === page && !allowLogin && /Login\.aspx/i.test(url)) throw new SessionEndedError("Accela session ended");
+      if (ctx === page && /Error\.aspx/i.test(url)) throw new PortalChangedError("Accela opened an error page");
+      if (/cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(url)) throw holdLimit(1800);
+    }
+    const title = await page.title().catch(() => "");
+    if (challengeText(title)) throw holdLimit(1800);
+  }
+
+  async function paced(action, { allowLogin = false } = {}) {
+    const before = pace.interval();
+    await pace.wait();
+    const started = Date.now();
+    try {
+      return await action();
+    } finally {
+      pace.note(Date.now() - started);
+      const after = pace.interval();
+      if (after !== before) log({ code: "pace", interval_ms: after });
+      await assertSession({ allowLogin });
+    }
+  }
+
+  async function login() {
+    const entry = arlingtonLoginUrl(loginUrl) || `${BASE}/Login.aspx`;
+    await paced(async () => {
+      try {
+        await page.goto(entry, { waitUntil: "commit", timeout: 90000 });
+      } catch (err) {
+        const title = await page.title().catch(() => "");
+        if (challengeText(title) || /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(page.url())) throw holdLimit(1800);
+        throw err;
+      }
+    }, { allowLogin: true });
+    const userSel = "#ctl00_PlaceHolderMain_LoginBox_txtUserId, input[name*='txtUserId'], #username";
+    const passSel = "#ctl00_PlaceHolderMain_LoginBox_txtPassword, input[name*='txtPassword'], #passwordRequired";
+    const deadline = Date.now() + 20000;
+    let form = null;
+    while (Date.now() < deadline && !form) {
+      for (const ctx of [page, ...page.frames()]) {
+        const user = ctx.locator(userSel).first();
+        const pass = ctx.locator(passSel).first();
+        if ((await user.count().catch(() => 0)) && (await pass.count().catch(() => 0))) {
+          form = { user, pass, ctx };
+          break;
+        }
+      }
+      if (!form) await page.waitForTimeout(400);
+    }
+    if (!form) {
+      const title = await page.title().catch(() => "");
+      if (challengeText(title) || /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(page.url())) throw holdLimit(1800);
+      throw new AuthError("Accela login form was not found");
+    }
+    await form.user.fill(username);
+    await form.pass.fill(password);
+    await paced(() => form.ctx.locator("#ctl00_PlaceHolderMain_LoginBox_btnLogin, button:has-text('Sign In'), input[type='submit']").first().click(), { allowLogin: true });
+    await page.waitForURL(/Dashboard|MyRecords|CapDetail/i, { timeout: 45000 }).catch(() => {});
+    if (/Login\.aspx|login-panel/i.test(page.url())) throw new AuthError("Accela login did not leave the login page");
+    await assertSession();
+    log({ code: "login_ok" });
+  }
+
+  async function moduleIsOpen(moduleName) {
+    return page.evaluate(new Function("name", `${sectionScript()}
+      const found = section(name);
+      return Boolean(found && found.grid && found.grid.offsetParent !== null && visibleShowing(found.box));
+    `), moduleName).catch(() => false);
+  }
+
+  function sectionScript() {
+    return `function section(name) {
+      const gridId = name === "Zoning" ? "CapList4_gdvPermitList" : "CapList2_gdvPermitList";
+      const headerId = name === "Zoning" ? "SectionHeader4_imgCollapseOrExpand" : "SectionHeader2_imgCollapseOrExpand";
+      const grid = document.querySelector('[id*="' + gridId + '"]');
+      const toggle = document.querySelector('img[id*="' + headerId + '"]');
+      let box = grid ? grid.parentElement : null;
+      while (box && box !== document.body && box.querySelectorAll('table[id*="gdvPermitList"]').length < 2) {
+        if (/Showing\\s+\\d+\\s*-/.test(box.innerText || "")) break;
+        const parent = box.parentElement;
+        if (!parent || parent.querySelectorAll('table[id*="gdvPermitList"]').length >= 2) break;
+        box = parent;
+      }
+      return { grid, toggle, box, head: toggle };
+    }
+    function visibleShowing(box) {
+      if (!box) return null;
+      const nodes = [box, ...box.querySelectorAll("td, span, div")];
+      for (const el of nodes) {
+        if (el !== box && el.offsetParent === null) continue;
+        const text = String(el.innerText || "").replace(/\\s+/g, " ").trim();
+        if (text.length > 48) continue;
+        const match = /Showing\\s+(\\d+)\\s*-\\s*(\\d+)\\s+of\\s+(\\d+)/i.exec(text);
+        if (!match) continue;
+        const from = Number(match[1]);
+        const to = Number(match[2]);
+        return { from, to, total: Number(match[3]), pageSize: to - from + 1 };
+      }
+      return null;
+    }`;
+  }
+
+  async function openModule(moduleName) {
+    await assertSession();
+    const open = /MyRecordsCap\.aspx/i.test(page.url()) ? await moduleIsOpen(moduleName) : false;
+    const step = recordsNavigation({ url: page.url(), moduleOpen: open });
+    if (step === "ready") return;
+    if (step === "reload") {
+      await paced(() => page.goto(RECORDS, { waitUntil: "domcontentloaded", timeout: 45000 }));
+    }
+    const opened = await paced(() => page.evaluate(new Function("name", `${sectionScript()}
+      const found = section(name);
+      if (!found || !found.grid || !found.toggle) return "missing";
+      if (found.grid.offsetParent !== null && found.box && /Showing\\s+\\d+\\s*-/.test(found.box.innerText || "")) return "open";
+      const target = found.toggle.closest("a, button") || found.toggle;
+      target.scrollIntoView({ block: "center" });
+      target.click();
+      return "clicked";
+    `), moduleName));
+    if (opened === "missing") throw new PortalChangedError(`${moduleName} was not on My Records`);
+    const visible = await page.waitForFunction(new Function("name", `${sectionScript()}
+      const found = section(name);
+      if (!found || !found.grid || !found.box) return false;
+      return Boolean(found.grid.offsetParent !== null && /Showing\\s+\\d+\\s*-/.test(found.box.innerText || ""));
+    `), moduleName, { timeout: 20000 }).then(() => true).catch(() => false);
+    if (!visible) throw new PortalChangedError(`${moduleName} permits did not open`);
+    await assertSession();
+  }
+
+  async function sectionHtml(moduleName) {
+    return page.evaluate(new Function("name", `${sectionScript()}
+      const found = section(name);
+      return found && found.box ? found.box.innerHTML : "";
+    `), moduleName);
+  }
+
+  async function listRecords(moduleName, pageNumber) {
+    await openModule(moduleName);
+    let fullPageSize = null;
+    if (pageNumber > 1) {
+      const shown = await page.evaluate(new Function("name", `${sectionScript()}
+        const found = section(name);
+        return visibleShowing(found && found.box);
+      `), moduleName);
+      const pageSize = (shown && shown.pageSize) || 10;
+      fullPageSize = pageSize;
+      const expectedFrom = ((pageNumber - 1) * pageSize) + 1;
+      if (shown && shown.total && expectedFrom > shown.total) {
+        throw new PortalChangedError(`${moduleName} has no page ${pageNumber}`);
+      }
+      const handle = await page.evaluateHandle(new Function("arg", `${sectionScript()}
+        const found = section(arg.name);
+        const root = found && found.box ? found.box : null;
+        if (!root) return null;
+        return [...root.querySelectorAll("a")].find((a) => {
+          const href = a.getAttribute("href") || "";
+          const box = a.getBoundingClientRect();
+          return a.textContent.trim() === String(arg.n)
+            && /gdvPermitList\\$ctl/i.test(href)
+            && !/btnExport|btnAddCollection|btnStatus|btnRenewal/i.test(href)
+            && box.width > 0 && box.height > 0;
+        }) || null;
+      `), { n: pageNumber, name: moduleName });
+      const link = handle.asElement();
+      if (!link) throw new PortalChangedError(`${moduleName} page ${pageNumber} was not found`);
+      await link.scrollIntoViewIfNeeded().catch(() => {});
+      await paced(() => Promise.all([
+        page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => null),
+        link.click({ timeout: 15000 }),
+      ]));
+      const arrived = await page.waitForFunction(new Function("arg", `${sectionScript()}
+        const found = section(arg.name);
+        const shown = visibleShowing(found && found.box);
+        return Boolean(found && found.grid && found.grid.offsetParent !== null && shown && shown.from === arg.from);
+      `), { name: moduleName, from: expectedFrom }, { timeout: 20000 }).then(() => true).catch(() => false);
+      if (!arrived) {
+        const actual = await page.evaluate(new Function("name", `${sectionScript()}
+          const found = section(name);
+          return visibleShowing(found && found.box);
+        `), moduleName).catch(() => null);
+        throw new PortalChangedError(`${moduleName} page ${pageNumber} showed ${actual && actual.from != null ? actual.from : "no range"} instead of ${expectedFrom}`);
+      }
+      await assertSession();
+    }
+    const parsed = parseMyRecords(await sectionHtml(moduleName), moduleName);
+    if (!Number.isInteger(parsed.total)) throw new PortalChangedError(`${moduleName} listing has no total`);
+    const expectedFrom = ((pageNumber - 1) * (fullPageSize || parsed.pageSize || 10)) + 1;
+    if (parsed.from !== null && parsed.from !== expectedFrom) {
+      throw new PortalChangedError(`${moduleName} opened page range ${parsed.from} instead of ${expectedFrom}`);
+    }
+    return { rows: parsed.rows, total: parsed.total, pageSize: parsed.pageSize || parsed.rows.length || 10 };
+  }
+
+  function recordNumber(record) {
+    return String((record && (record.permit_number || (record.fields && record.fields.permit_number))) || "");
+  }
+
+  async function recordIsOpen(record) {
+    const number = recordNumber(record);
+    const parsed = parsePortalRecordId(record && (record.portal_record_id || record));
+    if (!parsed || !/CapDetail\.aspx/i.test(page.url())) return false;
+    const url = page.url();
+    if (!url.includes(`capID1=${parsed.cap1}`) || !url.includes(`capID3=${parsed.cap3}`)) return false;
+    if (!new RegExp(`Module=${parsed.module}`, "i").test(url)) return false;
+    if (!number) return true;
+    return page.evaluate((wanted) => (document.body ? document.body.innerText || "" : "").includes(wanted), number).catch(() => false);
+  }
+
+  async function clickRecordInModule(moduleName, number) {
+    const handle = await page.evaluateHandle(new Function("arg", `${sectionScript()}
+      const found = section(arg.module);
+      const root = found && found.box ? found.box : null;
+      if (!root) return null;
+      return [...root.querySelectorAll("a")].find((a) => {
+        const text = (a.textContent || "").replace(/\\s+/g, " ").trim();
+        const href = a.getAttribute("href") || "";
+        const box = a.getBoundingClientRect();
+        return text === arg.number && /CapDetail\\.aspx/i.test(href) && !/queryproject|logout|signout/i.test(href) && box.width > 0 && box.height > 0;
+      }) || null;
+    `), { module: moduleName, number });
+    return clickHandle(handle);
+  }
+
+  /** Direct record URL first. A page that is not that cap is opened from its own Building or Zoning section. */
+  async function focusRecord(record) {
+    const id = record && (record.portal_record_id || record);
+    if (focused === id && await recordIsOpen(record)) {
+      await assertSession();
+      return;
+    }
+    await paced(() => page.goto(capUrl(id), { waitUntil: "domcontentloaded", timeout: 45000 }));
+    const number = recordNumber(record);
+    if (number) {
+      await page.waitForFunction((wanted) => (document.body ? document.body.innerText || "" : "").includes(wanted), number, { timeout: 8000 }).catch(() => null);
+    }
+    if (await recordIsOpen(record)) {
+      focused = id;
+      await assertSession();
+      return;
+    }
+    const parsed = parsePortalRecordId(id);
+    if (parsed && number) {
+      const first = await listRecords(parsed.module, 1);
+      const pageSize = first.pageSize || 10;
+      const pages = Math.max(1, Math.ceil((first.total || 0) / pageSize));
+      for (let pageNo = 1; pageNo <= pages && pageNo <= 12; pageNo += 1) {
+        if (pageNo > 1) await listRecords(parsed.module, pageNo);
+        const opened = await clickRecordInModule(parsed.module, number);
+        if (opened && await recordIsOpen(record)) {
+          focused = id;
+          await assertSession();
+          return;
+        }
+      }
+    }
+    throw new PortalChangedError("the record did not open from its module list");
+  }
+
+  async function clickHandle(handle, target = page) {
+    const link = handle.asElement();
+    if (!link) {
+      await handle.dispose().catch(() => {});
+      return false;
+    }
+    try {
+      await link.scrollIntoViewIfNeeded().catch(() => {});
+      const click = (opts) => Promise.all([
+        target.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 8000 }).catch(() => null),
+        link.click(opts),
+      ]);
+      return await paced(() => click({ timeout: 8000 })).then(() => true).catch(async (err) => {
+        if (!/not stable|timeout|detached|intercept/i.test(String(err && err.message))) throw err;
+        await page.waitForTimeout(600);
+        return paced(() => link.click({ force: true, timeout: 8000 })).then(() => true).catch(() => false);
+      });
+    } finally {
+      await handle.dispose().catch(() => {});
+    }
+  }
+
+  async function clickNamed(name) {
+    await assertSession();
+    const handle = await page.evaluateHandle((label) => {
+      const matches = (a) => {
+        const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+        return (text === label || text.startsWith(`${label} (`)) && a.offsetParent !== null && !/queryproject/i.test(a.getAttribute("href") || "");
+      };
+      return [...document.querySelectorAll("a")].find((a) => matches(a)) || null;
+    }, name);
+    return clickHandle(handle);
+  }
+
+  async function expandRecordInfo() {
+    const hidden = await page.evaluate(() => {
+      const link = [...document.querySelectorAll("a")].find((a) => (a.textContent || "").replace(/\s+/g, " ").trim() === "Processing Status");
+      return !link || link.offsetParent === null;
+    });
+    if (!hidden) return;
+    await clickNamed("Record Info");
+    await page.waitForFunction(() => {
+      const link = [...document.querySelectorAll("a")].find((a) => (a.textContent || "").replace(/\s+/g, " ").trim() === "Processing Status");
+      return Boolean(link && link.offsetParent !== null);
+    }, { timeout: 15000 }).catch(() => null);
+    await assertSession();
+  }
+
+  async function clickVisible(name) {
+    const present = await page.evaluate((label) => {
+      return [...document.querySelectorAll("a, button, span")].some((el) => {
+        const text = (el.innerText || "").replace(/\s+/g, " ").trim();
+        return text === label && text.length < 40 && el.offsetParent !== null;
+      });
+    }, name);
+    if (!present) return false;
+    const handle = await page.evaluateHandle((label) => {
+      const el = [...document.querySelectorAll("a, button, span")].find((node) => {
+        const text = (node.innerText || "").replace(/\s+/g, " ").trim();
+        return text === label && text.length < 40 && node.offsetParent !== null;
+      });
+      return (el && (el.closest("a, button") || el)) || null;
+    }, name);
+    return clickHandle(handle);
+  }
+
+  async function workflowMarkup() {
+    const html = await page.evaluate(() => {
+      const names = ["Application Submittal", "Completeness Check", "Plan Review", "Final Review", "Issuance", "Inspection"];
+      const panels = [...document.querySelectorAll("table, div, section")].filter((el) => {
+        const text = el.innerText || "";
+        const hits = names.filter((name) => text.includes(name)).length;
+        return hits >= 2 && text.length < 180000;
+      });
+      panels.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
+      return panels[0] ? panels[0].innerHTML : "";
+    }).catch(() => "");
+    return html || page.content();
+  }
+
+  async function expandWorkflow() {
+    let skipped = false;
+    for (let i = 0; i < 80; i += 1) {
+      const links = page.getByRole("link", { name: "Expand", exact: true });
+      const count = await links.count().catch(() => 0);
+      let target = null;
+      for (let n = 0; n < count; n += 1) {
+        const item = links.nth(n);
+        if (!(await item.isVisible().catch(() => false))) continue;
+        const inWorkflow = await item.evaluate((el) => {
+          if (el.getAttribute("data-sync-skip") === "1") return false;
+          const names = /Application Submittal|Completeness Check|Plan Review|Final Review|Issuance|Inspection/;
+          const reject = /More Details|Record Info|Payments|Create Amendment|Request Extension|Schedule or Request/;
+          let node = el;
+          for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+            const nearby = [...(node.parentElement ? node.parentElement.children : [])]
+              .map((child) => (child.innerText || "").replace(/\s+/g, " ").trim())
+              .filter((text) => text && text.length < 80)
+              .join(" | ");
+            if (names.test(nearby) && !reject.test(nearby)) return true;
+          }
+          return false;
+        }).catch(() => false);
+        if (inWorkflow) {
+          target = item;
+          break;
+        }
+      }
+      if (!target) return !skipped;
+      const stageIsOpen = (el) => {
+        const countStages = (text) => {
+          const withoutFinal = text.replace(/Final Review/g, " ");
+          const withoutPlural = text.replace(/Inspections/g, " ");
+          let count = 0;
+          if (/Application Submittal/.test(text)) count += 1;
+          if (/Completeness Check/.test(text)) count += 1;
+          if (/Final Review/.test(text)) count += 1;
+          if (/Plan Review/.test(withoutFinal)) count += 1;
+          if (/Issuance/.test(text)) count += 1;
+          if (/\bInspection\b/.test(withoutPlural)) count += 1;
+          return count;
+        };
+        let node = el;
+        let block = null;
+        for (let depth = 0; node && depth < 10; depth += 1, node = node.parentElement) {
+          const text = (node.innerText || "").replace(/\s+/g, " ").trim();
+          const count = countStages(text);
+          if (count === 1) block = node;
+          if (count > 1) break;
+        }
+        if (!block) return false;
+        return /\bCollapse\b|Due on|Marked as/.test((block.innerText || "").replace(/\s+/g, " "));
+      };
+      const alreadyOpen = await target.evaluate(stageIsOpen).catch(() => false);
+      if (alreadyOpen) {
+        await target.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
+        continue;
+      }
+      await paced(() => target.click({ timeout: 5000 })).catch(async () => {
+        await target.evaluate((el) => el.click()).catch(() => null);
+      });
+      let opened = false;
+      for (let wait = 0; wait < 12 && !opened; wait += 1) {
+        if (wait === 2) await target.evaluate((el) => el.click()).catch(() => null);
+        await page.waitForTimeout(400);
+        opened = await target.evaluate(stageIsOpen).catch(() => true);
+      }
+      if (!opened) {
+        skipped = true;
+        await target.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
+      }
+    }
+    return false;
+  }
+
+  async function cookieHeader(url) {
+    const list = await launched.context.cookies(url);
+    return list.map((c) => `${c.name}=${c.value}`).join("; ");
+  }
+
+  function eplanFrame() {
+    return page.frames().find((frame) => /\/PlanReviewIntegrated\//i.test(frame.url()) && !/SignIn|SignOut|QueryProject/i.test(frame.url()));
+  }
+
+  async function openEplan() {
+    const opened = await clickNamed("Plan Review");
+    if (!opened) return { state: "missing" };
+    const deadline = Date.now() + 15000;
+    let frame = null;
+    while (Date.now() < deadline && !frame) {
+      await assertSession();
+      const onPage = eplanPageState(await page.content().catch(() => ""));
+      if (onPage === "unused" || onPage === "no_approved_sets") return { state: onPage };
+      if (onPage === "unavailable" || onPage === "gateway") {
+        await page.waitForTimeout(2000);
+        const again = eplanPageState(await page.content().catch(() => ""));
+        if (again === "unused" || again === "no_approved_sets") return { state: again };
+        const recovered = eplanFrame();
+        if (recovered && !eplanPageState(await recovered.content().catch(() => ""))) return { state: "open", frame: recovered };
+        return { state: again || onPage };
+      }
+      frame = eplanFrame();
+      if (!frame) await page.waitForTimeout(500);
+    }
+    if (!frame) {
+      const onPage = eplanPageState(await page.content().catch(() => ""));
+      return { state: onPage || "missing" };
+    }
+    const html = await frame.content().catch(() => "");
+    const state = eplanPageState(html);
+    if (state === "unused") return { state };
+    if (state === "gateway" || state === "unavailable") {
+      await page.waitForTimeout(2000);
+      const again = eplanPageState(await frame.content().catch(() => ""));
+      if (again) return { state: again };
+      return { state: "open", frame };
+    }
+    return { state: "open", frame };
+  }
+
+  async function downloadIds(frame) {
+    return frame.evaluate(() => [...document.querySelectorAll("input.img-button.docaction[name], input[title='Download'][name]")]
+      .filter((el) => el.offsetParent !== null && /^\d{5,}$/.test(el.getAttribute("name") || ""))
+      .map((el) => el.getAttribute("name"))
+      .sort()).catch(() => []);
+  }
+
+  async function waitForDocumentGrid(frame, previousIds) {
+    const prior = (previousIds || []).join(",");
+    await frame.waitForFunction((before) => {
+      const text = document.body ? document.body.innerText || "" : "";
+      const ids = [...document.querySelectorAll("input.img-button.docaction[name], input[title='Download'][name]")]
+        .filter((el) => el.offsetParent !== null && /^\d{5,}$/.test(el.getAttribute("name") || ""))
+        .map((el) => el.getAttribute("name"))
+        .sort()
+        .join(",");
+      const settled = /does not have approved plan sets|have been uploaded for this project|no documents/i.test(text);
+      if (/Loading\.\.\./.test(text) && !ids) return false;
+      if (!before) return Boolean(ids) || settled;
+      return ids !== before || (settled && !ids);
+    }, prior, { timeout: 15000 }).catch(() => null);
+  }
+
+  async function folderHandle(frame, label) {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const handle = await frame.evaluateHandle((name) => {
+        const textOf = (el) => (el.textContent || "").replace(/\s+/g, " ").trim();
+        const matches = (text) => text === name || text.startsWith(`${name} (`);
+        const el = [...document.querySelectorAll("a, button, span, label, div[role], [role='tab'], [role='radio']")].find((node) => {
+          const text = textOf(node);
+          return matches(text) && text.length < 80 && node.offsetParent !== null && !/queryproject/i.test(node.getAttribute("href") || "");
+        });
+        if (!el) return null;
+        const parent = el.closest("a, button");
+        return parent && matches(textOf(parent)) ? parent : el;
+      }, label).catch(() => null);
+      if (handle && handle.asElement()) return handle;
+      if (handle) await handle.dispose().catch(() => {});
+      await frame.waitForTimeout(400);
+    }
+    return null;
+  }
+
+  async function clickLabel(frame, label) {
+    const handle = await folderHandle(frame, label);
+    if (handle && await clickHandle(handle, frame)) return true;
+    const frames = [frame, ...frame.childFrames()];
+    for (const candidate of frames) {
+      const loc = candidate.getByText(label, { exact: true });
+      const count = await loc.count().catch(() => 0);
+      for (let i = 0; i < Math.min(count, 6); i += 1) {
+        const item = loc.nth(i);
+        if (!(await item.isVisible().catch(() => false))) continue;
+        await item.scrollIntoViewIfNeeded().catch(() => {});
+        const clicked = await paced(() => Promise.all([
+          candidate.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 8000 }).catch(() => null),
+          item.click({ timeout: 15000 }),
+        ])).then(() => true).catch(() => false);
+        if (clicked) return true;
+      }
+    }
+    for (const candidate of [frame, ...frame.childFrames()]) {
+      const handle = await candidate.evaluateHandle((name) => {
+        const textOf = (el) => (el.textContent || "").replace(/\s+/g, " ").trim();
+        return [...document.querySelectorAll("a, label, span, [role='radio'], [role='tab']")].find((node) => {
+          const text = textOf(node);
+          return (text === name || text.startsWith(`${name} (`)) && text.length < 80 && !/queryproject/i.test(node.getAttribute("href") || "");
+        }) || null;
+      }, label).catch(() => null);
+      const el = handle && handle.asElement ? handle.asElement() : null;
+      if (!el) {
+        if (handle) await handle.dispose().catch(() => {});
+        continue;
+      }
+      const clicked = await paced(() => el.click({ force: true, timeout: 8000 })).then(() => true).catch(() => false);
+      await handle.dispose().catch(() => {});
+      if (clicked) return true;
+    }
+    return false;
+  }
+
+  async function labelInFrame(frame, label) {
+    const frames = [frame, ...frame.childFrames()];
+    for (const candidate of frames) {
+      const found = await candidate.evaluate((name) => [...document.querySelectorAll("a, label, span, [role='radio'], [role='tab']")].some((node) => {
+        const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+        return text === name || text.startsWith(`${name} (`);
+      }), label).catch(() => false);
+      if (found) return true;
+    }
+    return false;
+  }
+
+  async function visibleSentence(frame, sentence) {
+    return frame.evaluate((wanted) => [...document.querySelectorAll("td, div, span, p, li")].some((el) => {
+      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+      return text === wanted && el.offsetParent !== null;
+    }), sentence).catch(() => false);
+  }
+
+  async function readEplanFolder(frame, label) {
+    let activated = !label;
+    if (label) {
+      const before = await downloadIds(frame);
+      const beforeDocs = parseEplanDocuments(await frame.content().catch(() => "")).map((row) => row.plandocid).filter(Boolean).sort().join(",");
+      activated = await clickLabel(frame, label);
+      if (activated) {
+        await waitForDocumentGrid(frame, before);
+        const after = await downloadIds(frame);
+        const sameGrid = after.join(",") === before.join(",");
+        const emptySentence = /supporting/i.test(label)
+          ? "No supporting documents have been uploaded for this project."
+          : "This project does not have approved plan sets.";
+        const emptyFolder = await visibleSentence(frame, emptySentence);
+        const afterDocs = parseEplanDocuments(await frame.content().catch(() => "")).map((row) => row.plandocid).filter(Boolean).sort().join(",");
+        if (/supporting/i.test(label) && !emptyFolder && ((beforeDocs && beforeDocs === afterDocs) || (before.length && sameGrid))) activated = false;
+      }
+    }
+    let html = await frame.content().catch(() => "");
+    let rows = parseEplanDocuments(html);
+    const state = eplanPageState(html);
+    for (let i = 0; i < 20; i += 1) {
+      const handle = await frame.evaluateHandle(() => {
+        return [...document.querySelectorAll("a")].find((a) => /^next$/i.test((a.textContent || "").trim()) && a.offsetParent !== null && !/queryproject|signout/i.test(a.getAttribute("href") || "")) || null;
+      }).catch(() => null);
+      if (!handle) break;
+      const clicked = await clickHandle(handle, frame);
+      if (!clicked) break;
+      html = await frame.content().catch(() => "");
+      const extra = parseEplanDocuments(html);
+      if (!extra.length) break;
+      rows = rows.concat(extra);
+    }
+    return { rows: activated ? rows : [], state, activated, html };
+  }
+
+  async function readDocumentTypes(frame, parentKey) {
+    const select = frame.locator("select").filter({ has: frame.locator("option", { hasText: "Plan Set and Reference Documents" }) }).first();
+    const count = await select.locator("option").count().catch(() => 0);
+    if (count <= 1) return null;
+    const folders = [];
+    let complete = true;
+    for (let i = 0; i < count; i += 1) {
+      const label = ((await select.locator("option").nth(i).textContent().catch(() => "")) || "").trim();
+      if (!label || /^select\b/i.test(label)) continue;
+      const value = await select.locator("option").nth(i).getAttribute("value").catch(() => null);
+      const before = await downloadIds(frame);
+      const selected = await select.inputValue().catch(() => "");
+      let changed = selected === value && before.length > 0;
+      if (!changed) {
+        await paced(async () => {
+          changed = await select.selectOption(value ? { value } : { index: i }).then(() => true).catch(() => false);
+        });
+      }
+      if (!changed) {
+        complete = false;
+        break;
+      }
+      await waitForDocumentGrid(frame, selected === value ? [] : before);
+      const html = await frame.content().catch(() => "");
+      const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || String(i);
+      folders.push({ key: `${parentKey}:${slug}`, name: label, rows: parseEplanDocuments(html), state: eplanPageState(html) });
+    }
+    return { complete, folders };
+  }
+
+  async function readCommentApi(frame, record) {
+    const project = String((record && (record.permit_number || (record.fields && record.fields.permit_number))) || "").trim();
+    if (!project) return [];
+    let origin = "";
+    try { origin = new URL(frame.url()).origin; } catch (_) { return []; }
+    const url = `${origin}/PlanReviewPortalService/api/PlanReviewData/Comments?identifier=${encodeURIComponent(project)}`;
+    const res = await paced(() => page.request.get(url, { timeout: 45000 })).catch(() => null);
+    if (!res || res.status() !== 200) return [];
+    const text = await res.text().catch(() => "");
+    if (challengeText(text)) throw holdLimit(1800);
+    let json = null;
+    try { json = JSON.parse(text); } catch (_) { return []; }
+    const list = liftCommentRows(json);
+    return list.map((row, index) => {
+      const body = String(row.CommentText || row.commentText || row.Comment || row.comment || row.Text || row.text || row.Subject || row.subject || row.Description || row.description || "").replace(/\s+/g, " ").trim();
+      const id = String(row.CommentNumber || row.commentNumber || row.CommentId || row.commentId || row.ID || row.Id || row.id || "");
+      if ((!body && !/^CB-\d+$/i.test(id)) || /[+{}]|Loading\.\.\./.test(body)) return null;
+      return {
+        id: id || `comment-${index + 1}`,
+        status: String(row.Status || row.status || "") || null,
+        body: body.slice(0, 2000),
+        department: String(row.ReviewGroup || row.reviewGroup || row.Group || row.group || "Review Comments").slice(0, 120),
+        fileName: String(row.Sheet || row.sheet || row.SheetNumber || row.sheetNumber || "").slice(0, 80) || null,
+        reviewedRaw: String(row.CommentDate || row.commentDate || row.Date || row.date || ""),
+        cycle: row.Cycle || row.cycle || null,
+      };
+    }).filter(Boolean);
+  }
+
+  async function readProjectFields(frame) {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const unity = page.frames().find((candidate) => /GetUnityForm/i.test(candidate.url()) && /readOnly=true/i.test(candidate.url()));
+      const target = unity || frame;
+      const text = await target.evaluate(() => (document.body ? document.body.innerText : "")).catch(() => "");
+      if (/Project ID/i.test(text) && /Plan Review Project Name/i.test(text)) return parseProjectInformation(text);
+      await page.waitForTimeout(400);
+    }
+    return [];
+  }
+
+  async function readPermit(record) {
+    await focusRecord(record);
+    await expandRecordInfo();
+    if (await clickVisible("More Details")) await expandRecordInfo();
+    let html = await page.content();
+    let header = parseRecordHeader(html);
+    if (!header.statusRaw) {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => null);
+      await page.waitForTimeout(1200);
+      await expandRecordInfo();
+      html = await page.content();
+      header = parseRecordHeader(html);
+    }
+    const info = parseInfoFields(html);
+    await expandRecordInfo();
+    await clickNamed("Processing Status");
+    let expanded = await expandWorkflow();
+    let workflow = parseProcessingStatus(await workflowMarkup());
+    if (!workflow.recognized) {
+      await expandRecordInfo();
+      await clickNamed("Processing Status");
+      expanded = await expandWorkflow();
+      workflow = parseProcessingStatus(await workflowMarkup());
+    }
+    workflow.expanded = expanded;
+
+    await expandRecordInfo();
+    const relatedOpen = await clickNamed("Related Records");
+    const related = relatedOpen
+      ? { read: true, rows: parseRelatedRecords(await page.content()) }
+      : { read: false, rows: [], error: "related records were not opened" };
+    await expandRecordInfo();
+    const inspectionsOpen = await clickNamed("Inspections");
+    let inspections = { read: false, rows: [], error: "inspections were not opened" };
+    if (inspectionsOpen) {
+      let html = await page.content();
+      let rows = parseInspections(html);
+      const expected = inspectionExpected(html);
+      for (let pageNo = 2; expected && rows.length < expected && pageNo < 12; pageNo += 1) {
+        const handle = await page.evaluateHandle((wantedPage) => {
+          const heading = [...document.querySelectorAll("div, table, section, span")].find((el) => /Completed\s*\(\d+\)/.test(el.innerText || "") && (el.innerText || "").length < 80);
+          let root = heading || document.body;
+          const wanted = (a) => {
+            const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+            const title = a.getAttribute("title") || "";
+            const href = a.getAttribute("href") || "";
+            const pageLink = text === String(wantedPage) || new RegExp(`Page\\$${wantedPage}(?:\\D|$)`, "i").test(href) || new RegExp(`^page\\s*${wantedPage}$`, "i").test(title);
+            return (pageLink || /^Next\b/i.test(text)) && a.offsetParent !== null && !/schedule|queryproject|logout|signout/i.test(href);
+          };
+          while (root) {
+            const links = [...root.querySelectorAll("a")].filter(wanted);
+            const numbered = links.find((a) => {
+              const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+              const title = a.getAttribute("title") || "";
+              const href = a.getAttribute("href") || "";
+              return text === String(wantedPage) || new RegExp(`Page\\$${wantedPage}(?:\\D|$)`, "i").test(href) || new RegExp(`^page\\s*${wantedPage}$`, "i").test(title);
+            });
+            if (numbered) return numbered;
+            const next = links.find((a) => /^Next\b/i.test((a.textContent || "").replace(/\s+/g, " ").trim()));
+            if (next) return next;
+            if (root === document.body) break;
+            root = root.parentElement;
+          }
+          return null;
+        }, pageNo).catch(() => null);
+        if (!handle) break;
+        const clicked = await clickHandle(handle);
+        if (!clicked) break;
+        const extra = parseInspections(await page.content());
+        const before = rows.length;
+        for (const row of extra) {
+          const same = rows.some((have) => (
+            (row.inspectionId && have.inspectionId === row.inspectionId)
+            || (!row.inspectionId && have.name === row.name && have.status === row.status && have.dateRaw === row.dateRaw)
+          ));
+          if (!same) rows.push(row);
+        }
+        if (rows.length === before) break;
+      }
+      inspections = {
+        read: true,
+        rows,
+        expected,
+        complete: expected === null || rows.length === expected,
+        error: expected !== null && rows.length !== expected ? "inspection pages were not all read" : null,
+      };
+    }
+
+    let reviews = null;
+    const comments = await clickNamed("Review Comments");
+    if (comments) {
+      const rows = parseReviewComments(await page.content());
+      reviews = { present: true, rows, complete: true };
+    }
+
+    const documents = [];
+    const folders = [];
+    let complete = true;
+    let error = null;
+    await expandRecordInfo();
+    let attachmentsOpen = await clickNamed("Attachments");
+    if (!attachmentsOpen) {
+      await expandRecordInfo();
+      attachmentsOpen = await clickNamed("Attachments");
+    }
+    if (!attachmentsOpen) {
+      complete = false;
+      error = "attachments were not opened";
+    } else {
+      const frameDeadline = Date.now() + 15000;
+      let frame = null;
+      while (Date.now() < frameDeadline && !frame) {
+        frame = page.frames().find((f) => /AttachmentsList\.aspx/i.test(f.url())) || null;
+        if (!frame) await page.waitForTimeout(400);
+      }
+      frame = frame || page.mainFrame();
+      await frame.waitForFunction(() => {
+        const html = document.body ? document.body.innerHTML : "";
+        const text = document.body ? document.body.innerText || "" : "";
+        return /lnkFileName/i.test(html) || /No records found/i.test(text) || /Showing\s+\d+\s*-\s*\d+\s+of\s+\d+/i.test(text);
+      }, { timeout: 15000 }).catch(() => null);
+      let parsed = parseAccelaAttachments(await frame.content().catch(() => ""));
+      let rows = parsed.rows;
+      const total = parsed.showing && parsed.showing.total;
+      const attachmentHtml = await frame.content().catch(() => "");
+      const attachmentEmpty = /No records found/i.test(attachmentHtml);
+      if (!rows.length && !attachmentEmpty && total !== 0) {
+        complete = false;
+        error = error || "attachment list was not ready";
+      }
+      for (let n = 2; total && rows.length < total && n < 30; n += 1) {
+        const handle = await frame.evaluateHandle((pageNo) => {
+          return [...document.querySelectorAll("a")].find((a) => a.textContent.trim() === String(pageNo) && a.offsetParent !== null && /gdvAttachmentList/i.test(a.getAttribute("href") || "") && !/lnkFileName/i.test(a.getAttribute("href") || "")) || null;
+        }, n).catch(() => null);
+        if (!handle) break;
+        const clicked = await clickHandle(handle, frame);
+        if (!clicked) break;
+        parsed = parseAccelaAttachments(await frame.content().catch(() => ""));
+        rows = rows.concat(parsed.rows);
+      }
+      if (Number.isInteger(total) && rows.length !== total) {
+        complete = false;
+        error = "attachment pages were not all read";
+      }
+      folders.push({ key: "accela", name: "Record Info", parent: null, filesCount: null, downloadable: null });
+      folders.push({ key: "accela:attachments", name: "Attachments", parent: "accela", filesCount: rows.length, downloadable: true });
+      for (const row of rows) {
+        documents.push({
+          portalFileId: `accela:${encodeURIComponent(row.eventTarget)}`,
+          folderKey: "accela:attachments",
+          folderName: "Attachments",
+          name: row.name,
+          rawDate: row.rawDate,
+          dateKind: "accela",
+          sizeText: row.sizeText,
+          downloadable: true,
+          kind: "Attachment",
+        });
+      }
+    }
+
+    let projectInfo = { read: false, fields: [], error: "project information was not opened" };
+    let reviewResultsRead = false;
+    const eplan = await openEplan();
+    if (eplan.state === "gateway") {
+      complete = false;
+      error = error || "eplan_gateway_timeout";
+    } else if (eplan.state === "unavailable") {
+      complete = false;
+      error = error || "eplan documents were not available";
+    } else if (eplan.state === "missing") {
+      complete = false;
+      error = error || "eplan was not opened from Plan Review";
+    } else if (eplan.state === "unused") {
+      folders.push({ key: "eplan", name: "ePlan Review", parent: null, filesCount: 0, downloadable: null });
+      projectInfo = { read: true, fields: [] };
+    } else {
+      const project = await readEplanFolder(eplan.frame, "Project Information");
+      const projectFields = project.activated ? await readProjectFields(eplan.frame) : [];
+      projectInfo = project.activated
+        ? { read: projectFields.length > 0, fields: projectFields, error: projectFields.length ? null : "project information fields were not read" }
+        : { read: false, fields: [], error: "project information was not opened" };
+      folders.push({ key: "eplan", name: "ePlan Review", parent: null, filesCount: null, downloadable: true });
+      const stores = [
+        { label: "Plans & Documents", folderKey: "eplan:plans", folderName: "Plans & Documents", parent: "eplan", dateKind: "eplan-grid", children: ["Plan Set Documents", "Supporting Documents"] },
+        { label: "Review Results & Mark-ups", folderKey: "eplan:results", folderName: "Review Results & Mark-ups", parent: "eplan", dateKind: "eplan-grid" },
+        { label: "Approved Documents", folderKey: "eplan:approved", folderName: "Approved Documents", parent: "eplan", dateKind: "eplan-grid" },
+      ];
+      for (const store of stores) {
+        const read = await readEplanFolder(eplan.frame, store.label);
+        if (!read.activated) {
+          complete = false;
+          error = error || `${store.label} was not opened`;
+          continue;
+        }
+        if (read.state === "gateway") {
+          complete = false;
+          error = error || "eplan_gateway_timeout";
+          continue;
+        }
+        if (read.state === "no_approved_sets") {
+          folders.push({ key: store.folderKey, name: store.folderName, parent: store.parent, filesCount: 0, downloadable: true });
+          if (store.folderKey === "eplan:results") reviewResultsRead = true;
+          continue;
+        }
+        if (store.folderKey === "eplan:results") {
+          reviewResultsRead = true;
+          if (!reviews || !reviews.rows.length) {
+            await clickLabel(eplan.frame, "Review Comments");
+            const commentRows = parseReviewComments(await commentMarkup(eplan.frame));
+            const apiRows = commentRows.length ? [] : await readCommentApi(eplan.frame, record);
+            const rows = commentRows.length ? commentRows : apiRows;
+            reviews = rows.length
+              ? { present: true, rows, complete: true }
+              : { present: false, rows: [] };
+          }
+        }
+        const typed = store.folderKey === "eplan:approved" ? await readDocumentTypes(eplan.frame, store.folderKey) : null;
+        if (typed && !typed.complete) {
+          complete = false;
+          error = error || "an approved document type was not opened";
+        }
+        const optionCount = typed ? 0 : await eplan.frame.locator("select option").count().catch(() => 0);
+        if (optionCount > 1) {
+          complete = false;
+          error = error || "an ePlan document-type option was not opened";
+        }
+        folders.push({
+          key: store.folderKey, name: store.folderName, parent: store.parent,
+          filesCount: typed && typed.folders.length ? null : read.rows.length,
+          downloadable: read.rows.some((r) => r.downloadable),
+        });
+        const seen = new Set();
+        const pushRow = (row, index, folderKey, folderName) => {
+          const id = row.plandocid ? `eplan:${row.plandocid}` : `eplan-listed:${folderKey}:${index}:${row.name}`;
+          if (seen.has(id) || documents.some((d) => d.portalFileId === id)) return;
+          seen.add(id);
+          documents.push({
+            portalFileId: id,
+            folderKey,
+            folderName,
+            name: row.name,
+            rawDate: row.rawDate,
+            dateKind: /supporting/i.test(folderName) ? "accela" : store.dateKind,
+            downloadable: row.downloadable,
+            kind: folderName,
+          });
+        };
+        if (typed && typed.folders.length) {
+          for (const folder of typed.folders) {
+            folders.push({ key: folder.key, name: folder.name, parent: store.folderKey, filesCount: folder.rows.length, downloadable: folder.rows.some((r) => r.downloadable) });
+            folder.rows.forEach((row, index) => pushRow(row, index, folder.key, folder.name));
+          }
+        } else {
+          read.rows.forEach((row, index) => pushRow(row, index, store.folderKey, store.folderName));
+        }
+        if (store.children) {
+          for (const child of store.children) {
+            const childRead = await readEplanFolder(eplan.frame, child);
+            if (!childRead.activated) {
+              const present = await labelInFrame(eplan.frame, child);
+              if (!present || /supporting/i.test(child)) continue;
+              complete = false;
+              error = error || `${child} was not opened`;
+              continue;
+            }
+            const childKey = `${store.folderKey}:${child.toLowerCase().replace(/[^a-z]+/g, "-")}`;
+            folders.push({ key: childKey, name: child, parent: store.folderKey, filesCount: childRead.rows.length, downloadable: childRead.rows.some((r) => r.downloadable) });
+            childRead.rows.forEach((row, index) => {
+              const id = row.plandocid ? `eplan:${row.plandocid}` : `eplan-listed:${childKey}:${index}:${row.name}`;
+              if (documents.some((d) => d.portalFileId === id)) return;
+              documents.push({
+                portalFileId: id, folderKey: childKey, folderName: child, name: row.name, rawDate: row.rawDate,
+                dateKind: /supporting/i.test(child) ? "accela" : "eplan-grid", downloadable: row.downloadable, kind: child,
+              });
+            });
+          }
+        }
+      }
+    }
+
+    if (!reviews) {
+      reviews = reviewResultsRead || eplan.state === "unused"
+        ? { present: false, rows: [] }
+        : { present: true, rows: [], complete: false };
+    }
+
+    log({
+      code: "read_shape",
+      step: `info=${info.length} address=${info.some((field) => /work location|address/i.test(field.label))} description=${info.some((field) => field.label === "Project Description")} related=${related.rows.length} inspections=${inspections.rows.length}/${inspections.expected === undefined ? "" : inspections.expected} workflow_children=${workflow.stages.reduce((sum, stage) => sum + stage.children.length, 0)} reviews=${reviews ? reviews.rows.length : 0} documents=${documents.length}`,
+      state: error || eplan.state || "open",
+    });
+
+    return {
+      module: (parsePortalRecordId(record.portal_record_id) || {}).module || null,
+      header, info, workflow, reviews, related, inspections, projectInfo,
+      files: { read: true, complete, documents, folders, expectedDocuments: complete ? documents.length : null, error },
+    };
+  }
+
+  async function openAttachmentFrame() {
+    let frame = page.frames().find((item) => /\/FileUpload\/AttachmentsList\.aspx/i.test(item.url()));
+    const ready = async (candidate) => candidate.waitForFunction(() => {
+      const html = document.body ? document.body.innerHTML : "";
+      const text = document.body ? document.body.innerText || "" : "";
+      return /lnkFileName/i.test(html) || /No records found/i.test(text);
+    }, { timeout: 15000 }).then(() => true).catch(() => false);
+    if (frame && await ready(frame)) return frame;
+    await expandRecordInfo();
+    const opened = await clickNamed("Attachments");
+    if (!opened) return null;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      frame = page.frames().find((item) => /\/FileUpload\/AttachmentsList\.aspx/i.test(item.url()));
+      if (frame && await ready(frame)) return frame;
+      await page.waitForTimeout(400);
+    }
+    return null;
+  }
+
+  async function keepAttachmentQuery(frame) {
+    const info = await frame.evaluate(() => {
+      const form = document.querySelector("form");
+      return { href: location.href, action: form ? (form.getAttribute("action") || "") : null };
+    }).catch(() => null);
+    if (!info || info.action === null) return false;
+    const postUrl = attachmentPostUrl(info.href, info.action);
+    if (!postUrl) return false;
+    await frame.evaluate((url) => {
+      const form = document.querySelector("form");
+      if (form) form.action = url;
+    }, postUrl).catch(() => null);
+    return true;
+  }
+
+  async function findAttachmentLink(frame, eventTarget, fileName) {
+    for (let pageNo = 1; pageNo <= 12; pageNo += 1) {
+      const handle = await frame.evaluateHandle(({ eventTarget: target, fileName: name }) => {
+        const links = [...document.querySelectorAll("a")].filter((anchor) => {
+          const href = anchor.getAttribute("href") || "";
+          return /lnkFileName/i.test(href) && !/downloadselected|queryproject|logout|signout/i.test(href);
+        });
+        const exact = links.find((anchor) => (anchor.getAttribute("href") || "").includes(target));
+        if (exact) return exact;
+        const wanted = String(name || "").replace(/\s+/g, " ").trim();
+        if (!wanted) return null;
+        return links.find((anchor) => {
+          const row = anchor.closest("tr");
+          const text = ((row && row.innerText) || anchor.textContent || "").replace(/\s+/g, " ");
+          return text.includes(wanted);
+        }) || null;
+      }, { eventTarget, fileName }).catch(() => null);
+      if (handle && handle.asElement()) return handle;
+      if (handle) await handle.dispose().catch(() => {});
+      const next = await frame.evaluateHandle((wantedPage) => {
+        return [...document.querySelectorAll("a")].find((anchor) => {
+          const href = anchor.getAttribute("href") || "";
+          return (anchor.textContent || "").trim() === String(wantedPage)
+            && /gdvAttachmentList/i.test(href)
+            && !/lnkFileName/i.test(href);
+        }) || null;
+      }, pageNo + 1).catch(() => null);
+      const nextLink = next && next.asElement();
+      if (!nextLink) {
+        if (next) await next.dispose().catch(() => {});
+        return null;
+      }
+      await nextLink.click({ timeout: 8000 }).catch(() => null);
+      await next.dispose().catch(() => {});
+      await frame.waitForFunction(() => /lnkFileName/i.test(document.body ? document.body.innerHTML : ""), { timeout: 10000 }).catch(() => null);
+    }
+    return null;
+  }
+
+  async function downloadDocument(doc, opts = {}) {
+    if (downloading) throw new SafetyViolationError("an Arlington download is already in progress");
+    if (!opts.dest) throw new SafetyViolationError("an Arlington download has no destination");
+    downloading = true;
+    try {
+      const id = String((doc && doc.portal_file_id) || "");
+      if (id.startsWith("eplan:")) {
+        const frame = eplanFrame();
+        if (!frame) throw new SessionEndedError("ePlan frame is not open");
+        const token = await frame.locator("input[name='__RequestVerificationToken']").first().inputValue().catch(() => "");
+        const client = {
+          postForm: async (pathname, fields) => {
+            await pace.wait();
+            const res = await page.request.post(new URL(pathname, frame.url()).toString(), { form: fields });
+            const hit = limitFromStatus({
+              status: res.status(),
+              resourceType: "document",
+              retryAfter: res.headers()["retry-after"],
+              url: res.url(),
+            });
+            if (hit) {
+              pace.hold(hit);
+              throw hit;
+            }
+            const text = await res.text();
+            if (challengeText(text)) throw holdLimit(1800);
+            let json = null;
+            try { json = JSON.parse(text); } catch (_) { json = null; }
+            return { status: res.status(), json };
+          },
+          get: async (pathname, getOpts) => {
+            await pace.wait();
+            const streamed = await streamHttpToFile({
+              url: new URL(pathname, frame.url()).toString(),
+              headers: { cookie: await cookieHeader(frame.url()), accept: "*/*" },
+              dest: getOpts && getOpts.dest,
+              signal: opts.signal,
+            });
+            if (challengeText(streamed.header)) throw holdLimit(1800);
+            return streamed;
+          },
+        };
+        return downloadEplanDocument(client, {
+          plandocid: id.slice("eplan:".length),
+          token,
+          dest: opts.dest,
+          pause: () => pace.wait(),
+        });
+      }
+      if (id.startsWith("accela:")) {
+        const eventTarget = decodeURIComponent(id.slice("accela:".length));
+        if (!/lnkFileName/i.test(eventTarget) || /logout|signout|queryproject|downloadselected|upload|delete/i.test(eventTarget)) {
+          throw new SafetyViolationError("attachment target is not a file link");
+        }
+        const frame = await openAttachmentFrame();
+        if (!frame) throw new PortalChangedError("attachment list is not open");
+        const linkHandle = await findAttachmentLink(frame, eventTarget, doc.file_name);
+        const link = linkHandle && linkHandle.asElement();
+        if (!link) {
+          if (linkHandle) await linkHandle.dispose().catch(() => {});
+          throw new PortalChangedError("attachment file link was not on the list");
+        }
+        const posted = await keepAttachmentQuery(frame);
+        if (!posted) {
+          await linkHandle.dispose().catch(() => {});
+          throw new PortalChangedError("attachment form was not found");
+        }
+        let responseType = "";
+        const onResponse = (res) => {
+          try {
+            if (res.request().method() !== "POST" || !/\/FileUpload\/AttachmentsList\.aspx/i.test(res.url())) return;
+            const type = res.headers()["content-type"] || "";
+            if (type) responseType = type.split(";")[0].trim();
+          } catch (_) { /* the download event still carries the bytes */ }
+        };
+        page.on("response", onResponse);
+        const downloadPromise = page.waitForEvent("download", { timeout: 45000 });
+        downloadPromise.catch(() => {});
+        try {
+          await paced(() => link.click({ timeout: 8000 })).catch((err) => {
+            if (!/download is starting|net::ERR_ABORTED/i.test(String(err && err.message))) throw err;
+          });
+          const download = await downloadPromise;
+          await download.saveAs(opts.dest);
+        } finally {
+          page.off("response", onResponse);
+          await linkHandle.dispose().catch(() => {});
+        }
+        const header = Buffer.alloc(512);
+        const fd = fs.openSync(opts.dest, "r");
+        const read = fs.readSync(fd, header, 0, 512, 0);
+        fs.closeSync(fd);
+        const size = fs.statSync(opts.dest).size;
+        const bytes = header.subarray(0, read);
+        if (challengeText(bytes)) throw holdLimit(1800);
+        if (isLoginPage(bytes)) throw new SessionEndedError("Accela session ended");
+        const checked = classifyPortalBody({ header: bytes, size, contentType: responseType || "application/octet-stream" });
+        if (!checked.ok) throw new PortalChangedError(`accela_attachment_${checked.error}`);
+        return { path: opts.dest, header: bytes, size, contentType: checked.contentType, endpoint: "accela_attachment" };
+      }
+      throw new PortalChangedError("file is not an ePlan or Accela document");
+    } finally {
+      downloading = false;
+    }
+  }
+
+  async function readInspections() {
+    await expandRecordInfo();
+    const inspectionsOpen = await clickNamed("Inspections");
+    if (!inspectionsOpen) return { read: false, rows: [], error: "inspections were not opened" };
+    let html = await page.content();
+    let rows = parseInspections(html);
+    const expected = inspectionExpected(html);
+    for (let pageNo = 2; expected && rows.length < expected && pageNo < 12; pageNo += 1) {
+      const handle = await page.evaluateHandle((wantedPage) => {
+        const heading = [...document.querySelectorAll("div, table, section, span")].find((el) => /Completed\s*\(\d+\)/.test(el.innerText || "") && (el.innerText || "").length < 80);
+        let root = heading || document.body;
+        const wanted = (a) => {
+          const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+          const title = a.getAttribute("title") || "";
+          const href = a.getAttribute("href") || "";
+          const pageLink = text === String(wantedPage) || new RegExp(`Page\\$${wantedPage}(?:\\D|$)`, "i").test(href) || new RegExp(`^page\\s*${wantedPage}$`, "i").test(title);
+          return (pageLink || /^Next\b/i.test(text)) && a.offsetParent !== null && !/schedule|queryproject|logout|signout/i.test(href);
+        };
+        while (root) {
+          const links = [...root.querySelectorAll("a")].filter(wanted);
+          const numbered = links.find((a) => {
+            const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+            const title = a.getAttribute("title") || "";
+            const href = a.getAttribute("href") || "";
+            return text === String(wantedPage) || new RegExp(`Page\\$${wantedPage}(?:\\D|$)`, "i").test(href) || new RegExp(`^page\\s*${wantedPage}$`, "i").test(title);
+          });
+          if (numbered) return numbered;
+          const next = links.find((a) => /^Next\b/i.test((a.textContent || "").replace(/\s+/g, " ").trim()));
+          if (next) return next;
+          if (root === document.body) break;
+          root = root.parentElement;
+        }
+        return null;
+      }, pageNo).catch(() => null);
+      if (!handle) break;
+      const clicked = await clickHandle(handle);
+      if (!clicked) break;
+      const extra = parseInspections(await page.content());
+      const before = rows.length;
+      for (const row of extra) {
+        const same = rows.some((have) => (
+          (row.inspectionId && have.inspectionId === row.inspectionId)
+          || (!row.inspectionId && have.name === row.name && have.status === row.status && have.dateRaw === row.dateRaw)
+        ));
+        if (!same) rows.push(row);
+      }
+      if (rows.length === before) break;
+    }
+    return {
+      read: true,
+      rows,
+      expected,
+      complete: expected === null || rows.length === expected,
+      counts: rows.reduce((acc, row) => { acc[row.status] = (acc[row.status] || 0) + 1; return acc; }, {}),
+    };
+  }
+
+  async function commentMarkup(frame) {
+    const deadline = Date.now() + 8000;
+    let html = "";
+    while (Date.now() < deadline) {
+      const parts = [];
+      for (const candidate of [frame, ...frame.childFrames()]) parts.push(await candidate.content().catch(() => ""));
+      html = parts.join("\n");
+      if (/CB-\d+/.test(html) || /no comments have been/i.test(html)) return html;
+      await page.waitForTimeout(400);
+    }
+    return html;
+  }
+
+  async function readGaps(record, options = {}) {
+    const parts = new Set(options.parts || ["workflow", "inspections", "supporting", "reviews"]);
+    await focusRecord(record);
+    await expandRecordInfo();
+    await clickNamed("Processing Status");
+    const expanded = parts.has("workflow") ? await expandWorkflow() : false;
+    const workflow = parseProcessingStatus(await workflowMarkup());
+    workflow.expanded = expanded;
+    const inspections = parts.has("inspections")
+      ? await readInspections()
+      : { read: false, rows: [], complete: false, expected: null };
+    const eplan = parts.has("supporting") || parts.has("reviews") ? await openEplan() : { state: "skipped" };
+    let supporting = { present: false, opened: false, rows: [], reason: eplan.state === "open" ? "not in the document" : "eplan was not opened" };
+    let reviews = { present: false, rows: [], source: null, control: false };
+    if (eplan.state === "open") {
+      await clickLabel(eplan.frame, "Plans & Documents");
+      const present = await labelInFrame(eplan.frame, "Supporting Documents");
+      if (present) {
+        const read = await readEplanFolder(eplan.frame, "Supporting Documents");
+        const selected = await eplan.frame.evaluate(() => {
+          const hit = [...document.querySelectorAll("input[type='radio'], [role='radio']")].find((node) => node.checked || node.getAttribute("aria-checked") === "true");
+          const text = hit ? ((hit.labels && hit.labels[0] && hit.labels[0].textContent) || hit.getAttribute("aria-label") || hit.value || "") : "";
+          return String(text).replace(/\s+/g, " ").trim().slice(0, 60);
+        }).catch(() => "");
+        supporting = {
+          present: true,
+          opened: read.activated,
+          rows: read.activated ? read.rows : [],
+          selected,
+          reason: read.activated ? null : "the control did not open a separate grid",
+        };
+      }
+      const results = parts.has("reviews") ? await readEplanFolder(eplan.frame, "Review Results & Mark-ups") : { activated: false, rows: [] };
+      const control = parts.has("reviews") && await labelInFrame(eplan.frame, "Review Comments");
+      if (control) await clickLabel(eplan.frame, "Review Comments");
+      const commentRows = parts.has("reviews") ? parseReviewComments(await commentMarkup(eplan.frame)) : [];
+      const apiRows = parts.has("reviews") && !commentRows.length ? await readCommentApi(eplan.frame, record) : [];
+      const rows = commentRows.length ? commentRows : apiRows;
+      reviews = {
+        present: rows.length > 0,
+        rows,
+        source: commentRows.length ? "grid" : (apiRows.length ? "api" : null),
+        control,
+        letters: results.activated ? results.rows.length : 0,
+      };
+    }
+    return { workflow, inspections, supporting, reviews, eplan: eplan.state };
+  }
+
+  await login();
+
+  return {
+    listRecords, readPermit, readGaps, focusRecord, downloadDocument,
+    close: async () => { await launched.close().catch(() => {}); },
+  };
+}
+
+module.exports = { createArlingtonLiveTransport, arlingtonLoginUrl, capUrl };

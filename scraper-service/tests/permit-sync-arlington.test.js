@@ -1,0 +1,768 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const { accelaDate, eplanGridDate } = require("../permit-sync/adapters/arlington-accela/dates");
+const { decideRequest } = require("../permit-sync/adapters/arlington-accela/guard");
+const { downloadEplanDocument } = require("../permit-sync/adapters/arlington-accela/download");
+const parse = require("../permit-sync/adapters/arlington-accela/parse");
+const norm = require("../permit-sync/adapters/arlington-accela/normalize");
+const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-accela/adapter");
+const { createArlingtonFileCapture } = require("../permit-sync/adapters/arlington-accela/capture");
+const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl } = require("../permit-sync/adapters/arlington-accela/content");
+const { buildBatch } = require("../permit-sync/core/ingest");
+const { downloadDecision } = require("../permit-sync/core/downloads");
+const { ShutdownError, LeaseLostError } = require("../permit-sync/core/errors");
+const policy = require("../permit-sync/deep/policy");
+const worker = require("../permit-sync/worker-entry");
+const lock = require("../lib/dc-credential-lock");
+
+const PDF = Buffer.from("%PDF-1.4\n%arlington\n");
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const ZIP = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+
+test("Arlington dates keep each portal's order and drop the placeholder due date", () => {
+  assert.equal(accelaDate("04/07/2026"), "2026-04-07");
+  assert.equal(eplanGridDate("04/07/2026"), "2026-07-04");
+  assert.equal(accelaDate("11/16/2026"), "2026-11-16");
+  assert.equal(eplanGridDate("24/07/2026"), "2026-07-24");
+  assert.equal(accelaDate("12/31/9999"), null);
+  assert.equal(eplanGridDate("31/12/9999"), null);
+  assert.equal(eplanGridDate("31/12/2026"), "2026-12-31");
+  assert.equal(eplanGridDate("32/13/2026"), null);
+});
+
+test("Arlington request guard allows the verified reads and refuses mutating actions", () => {
+  assert.equal(decideRequest({ method: "GET", url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/MyRecordsCap.aspx" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/MyRecordsCap.aspx", body: "__EVENTTARGET=ctl00%24PlaceHolderMain%24CapList2%24gdvPermitList%24ctl13%24ctl03" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://aca-prod.accela.com/ARLINGTONCO/FileUpload/AttachmentsList.aspx", body: "__EVENTTARGET=ctl00%24lnkFileName" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/InvokeDownloadDocument" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/PollDownloadDocument" }).allowed, true);
+  assert.equal(decideRequest({ method: "GET", url: "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/DocumentStream" }).allowed, true);
+  assert.equal(decideRequest({ method: "GET", url: "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/DocumentStream?id=1" }).allowed, false);
+  for (const url of [
+    "https://aca-prod.accela.com/ARLINGTONCO/Logout.aspx",
+    "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/SignIn/SignOut",
+    "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/QueryProject/abc",
+    "https://washington-dc-us.avolvecloud.com/Project/Index",
+  ]) assert.equal(decideRequest({ method: "GET", url }).allowed, false, url);
+  assert.equal(decideRequest({ method: "POST", url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/MyRecordsCap.aspx", body: "__EVENTTARGET=gdvPermitListtop4btnAddCollection" }).allowed, false);
+  assert.equal(decideRequest({ method: "POST", url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx", body: "__EVENTTARGET=btnRenewalStatus" }).allowed, false);
+  assert.equal(decideRequest({ method: "POST", url: "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/Upload" }).allowed, false);
+  assert.equal(decideRequest({ method: "GET", url: "https://performance.radar.cloudflare.com/beacon" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://performance.radar.cloudflare.com/beacon" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform" }).allowed, false);
+});
+
+test("ePlan download waits for percent 100, then reads DocumentStream once", async () => {
+  const calls = [];
+  let open = 0;
+  const client = {
+    async postForm(path, fields) {
+      open += 1;
+      assert.equal(open, 1);
+      calls.push(path);
+      open -= 1;
+      if (path.endsWith("InvokeDownloadDocument")) {
+        assert.equal(fields.plandocid, "2831043");
+        assert.ok(fields.__RequestVerificationToken);
+        return { json: { StreamID: "stream-1", ErrorMessage: null } };
+      }
+      const percent = calls.filter((c) => c.endsWith("PollDownloadDocument")).length === 1 ? 40 : 100;
+      assert.equal(fields.streamID, "stream-1");
+      return { json: { URL: percent === 100 ? "/PlanReviewIntegrated/Plan/DocumentStream" : "", PercentComplete: percent } };
+    },
+    async get(path) {
+      open += 1;
+      assert.equal(open, 1);
+      calls.push(path);
+      open -= 1;
+      return { contentType: "application/pdf", buf: PDF };
+    },
+  };
+  const body = await downloadEplanDocument(client, { plandocid: "2831043", token: "t", pause: async () => {} });
+  assert.equal(body.bytes, PDF.length);
+  assert.deepEqual(calls, [
+    "/PlanReviewIntegrated/Plan/InvokeDownloadDocument",
+    "/PlanReviewIntegrated/Plan/PollDownloadDocument",
+    "/PlanReviewIntegrated/Plan/PollDownloadDocument",
+    "/PlanReviewIntegrated/Plan/DocumentStream",
+  ]);
+  await assert.rejects(downloadEplanDocument({
+    postForm: async () => ({ json: { ErrorMessage: "no", StreamID: null } }),
+    get: async () => { throw new Error("stream should not be requested"); },
+  }, { plandocid: "2831043", token: "t" }), /eplan_invoke_failed/);
+});
+
+test("My Records skips drafts and ePlan plandocid comes from the Download input name", () => {
+  const html = `
+    <div>Showing 1-2 of 2</div>
+    <table>
+      <tr><td><a href="/ARLINGTONCO/Cap/CapDetail.aspx?Module=Building&amp;capID1=26REC&amp;capID2=00000&amp;capID3=009BF&amp;agencyCode=ARLINGTONCO">CTBO26-01812</a></td><td>Finaled</td></tr>
+      <tr><td>26TMP-0016161</td><td><a href="javascript:__doPostBack('btnStatus','')">Resume Application</a></td></tr>
+    </table>`;
+  const listed = parse.parseMyRecords(html, "Building");
+  assert.equal(listed.total, 2);
+  assert.equal(listed.rows[0].draft, false);
+  assert.equal(listed.rows[0].cap3, "009BF");
+  assert.equal(listed.rows[1].draft, true);
+
+  const docs = parse.parseEplanDocuments(`
+    <table>
+      <tr><td>Review Results Letter 7/24/2026</td><td>24/07/2026</td><td><input title="Download" name="2831043"></td></tr>
+      <tr><td>Approved Plan Set 7/24/2026</td><td>24/07/2026</td><td><input class="img-button docaction" name="2831042" title="Download"></td></tr>
+      <tr><td>CO_Commercial_Report_20261116_161308.pdf</td><td>11/16/2026</td><td><input title="Delete" name="999999"></td></tr>
+      <tr><td>"+discipline+"</td><td>Loading...</td></tr>
+      <tr><td>" + fileName + "</td><td>"+data['doctype']+"</td></tr>
+      <tr><td>Building Permit</td><td>Plan Documents</td></tr>
+      <tr><td>Civil Engineering Project</td></tr>
+      <tr><td>Land Disturbing Activity Permit</td></tr>
+      <tr><td>No supporting documents have been uploaded for this project.</td></tr>
+      <tr><td>Review Cycle All 1: 14/05/2026 - 01/06/2026 (Closed)</td></tr>
+    </table>`);
+  assert.equal(docs.length, 3);
+  assert.equal(docs[0].plandocid, "2831043");
+  assert.equal(docs[0].downloadable, true);
+  assert.equal(docs[1].plandocid, "2831042");
+  assert.equal(docs[1].name, "Approved Plan Set 7/24/2026");
+  assert.equal(docs[2].plandocid, null);
+  assert.equal(docs[2].downloadable, false);
+  const project = parse.parseProjectInformation("Project Information Project ID CTBO26-01812 Accela CAP ID 26REC-00000-009BF Review Type 12 Plan Review Project Name Interior alteration Address 4300 WILSON BLVD CPHD Case # <none>");
+  assert.equal(project.find((field) => field.label === "Plan Review Project Name").value, "Interior alteration");
+});
+
+test("processing status maps placeholder due dates to empty and keeps the stage", () => {
+  const parsed = parse.parseProcessingStatus(`
+    <div>Plan Review Previously Active
+      <table><tr><td>Revisions Required</td><td>OnBase Plan Review</td><td>04/24/2026</td><td>12/31/9999</td></tr></table>
+    </div>
+    <div>Final Review</div>`);
+  assert.equal(parsed.recognized, true);
+  assert.equal(parsed.stages[0].previouslyActive, true);
+  const tasks = norm.taskItems(parsed.stages);
+  assert.equal(tasks[0].fields.due_at, null);
+  assert.equal(tasks[0].fields.started_at, "2026-04-24");
+  assert.equal(tasks[0].fields.workflow_portal_id, "Plan Review");
+  assert.equal(norm.statusFields({ statusRaw: "Finaled" }).status, "finaled");
+  assert.equal(norm.statusFields({ statusRaw: "Issued Awaiting Insp" }).status, "issued");
+  const numbered = norm.statusFields({ statusRaw: "Issued Awaiting Insp", permitNumber: "B2201003" });
+  assert.equal(numbered.permit_number, "B2201003");
+  assert.equal(numbered.permit_number_normalized, "B2201003");
+  assert.equal(norm.statusFields({ statusRaw: "Issued", permitNumber: "LDAP23-00156-REN4" }).permit_number_normalized, "LDAP2300156REN4");
+  assert.equal("permit_number" in norm.statusFields({ statusRaw: "Finaled" }), false);
+  const menu = parse.parseProcessingStatus(`<a>Inspections</a><div>Inspection</div><a>Plan Review</a><div>Plan Review</div>`);
+  assert.deepEqual(menu.stages.map((stage) => stage.name), ["Inspection", "Plan Review"]);
+  const inspections = parse.parseInspections(`
+    <table>
+      <tr><td>My Account</td><td>|</td></tr>
+      <tr><td>C: Framing</td><td>Approved</td><td>09/18/2026</td></tr>
+    </table>`);
+  assert.equal(inspections.length, 1);
+  assert.equal(inspections[0].name, "C: Framing");
+  assert.equal(inspections[0].status, "Approved");
+  const nested = parse.parseInfoFields(`<div>Work Location</div><script>var searchWaterMark = 'Search...'; function ctl00_PlaceHolderMain_shWorkLocation_Keydown(event){}</script><div>4300 WILSON BLVD #220</div><div>Owner</div><div>NDH II POINT LLC</div>`);
+  assert.equal(nested.find((field) => field.label === "Work Location").value, "4300 WILSON BLVD #220");
+  assert.equal(nested.find((field) => field.label === "Owner").value, "NDH II POINT LLC");
+  assert.equal(norm.infoFields(nested).address, "4300 WILSON BLVD #220");
+  const menuDescription = parse.parseInfoFields(`<div>Project Description</div><div>Payments, Fees</div><div>Work Location</div><div>4300 WILSON BLVD 220</div>`);
+  assert.equal(menuDescription.some((field) => field.label === "Project Description"), false);
+  assert.equal(norm.infoFields([
+    { label: "Work Location", value: "4300 WILSON BLVD #220" },
+    { label: "Description", value: "Processing Status, Related Records" },
+    { label: "Plan Review Project Name", value: "Interior alteration" },
+  ]).description, "Interior alteration");
+  assert.equal(norm.infoFields([
+    { label: "Description", value: "Payments, Fees" },
+    { label: "Plan Review Project Name", value: "4300 WILSON BLVD 220" },
+  ]).description, "4300 WILSON BLVD 220");
+  const numeric = parse.parseProcessingStatus(`<div>Plan Review<table><tr><td>775853</td><td>04/24/2026</td></tr><tr><td>Revisions Required</td><td>05/01/2026</td></tr></table></div>`);
+  assert.deepEqual(numeric.stages[0].children.map((child) => child.status), ["Revisions Required"]);
+  const history = parse.parseProcessingStatus(`
+    <div>Completeness Check
+      Additional Information Required OnBase Plan Review 04/24/2026 12/31/9999
+      Accepted Fees Due 05/14/2026 12/31/9999
+      <table><tr><td>$122.40</td><td>04/24/2026</td></tr></table>
+    </div>
+    <div>Plan Review
+      Revisions Required 06/01/2026 12/31/9999
+      Approved C. Framing (34252958) Result by: Inspector on 09/18/2026
+    </div>
+    <div>Final Review</div>`);
+  assert.deepEqual(history.stages[0].children.map((child) => child.status), ["Additional Information Required", "Accepted Fees Due"]);
+  assert.equal(history.stages[0].children[0].assignee, "OnBase Plan Review");
+  const afterDate = parse.parseProcessingStatus(`<div>Plan Review Revisions Required 06/02/2026 OnBase Plan Review</div>`);
+  assert.equal(afterDate.stages[0].children[0].assignee, "OnBase Plan Review");
+  const person = parse.parseProcessingStatus(`<div>Plan Review<table><tr><td>Approved</td><td>04/24/2026</td><td>Jane Smith</td></tr></table></div>`);
+  assert.equal(person.stages[0].children[0].assignee, null);
+  const renewal = parse.parseRecordHeader("<h1>Record LDAP23-00156-REN4:</h1><div>Record Status: Issued</div><div>Related Expired</div>");
+  assert.equal(renewal.permitNumber, "LDAP23-00156-REN4");
+  assert.equal(renewal.statusRaw, "Issued");
+  const legacy = parse.parseRecordHeader("<h1>Record B2201028:</h1><div>Record Status: Finaled</div><div>Expiration Date: 12/07/2025</div>");
+  assert.equal(legacy.permitNumber, "B2201028");
+  assert.equal(legacy.statusRaw, "Finaled");
+  const listedSuffix = parse.parseMyRecords(`<table><tr><td><a href="/ARLINGTONCO/Cap/CapDetail.aspx?Module=Building&amp;capID1=26REC&amp;capID2=00000&amp;capID3=00GD6">LDAP23-00156-REN4</a></td><td>Issued</td></tr></table>`, "Building");
+  assert.equal(listedSuffix.rows[0].permitNumber, "LDAP23-00156-REN4");
+  assert.equal(listedSuffix.rows[0].draft, false);
+  const submitted = parse.parseProcessingStatus("<div>Application Submittal Due on 07/16/2026, assigned to TBD Marked as Submitted on 07/16/2026 by Accela Administrator</div><div>Issuance</div>");
+  assert.equal(submitted.recognized, true);
+  assert.equal(submitted.stages[0].children[0].status, "Submitted");
+  assert.equal(submitted.stages[0].children[0].dueRaw, "07/16/2026");
+  assert.equal(submitted.stages[0].children[0].statusDateRaw, "07/16/2026");
+  assert.equal(submitted.stages[0].children[0].assignee, null);
+  assert.equal(parse.eplanPageState("<div>This record does not use plan review.</div>"), "unused");
+  assert.equal(parse.eplanPageState("<div>Unable to complete server request to ViewDocuments</div>"), "unavailable");
+  const sameNumber = [
+    norm.discoveryRecord({ permitNumber: "LDAP23-00156", cap1: "26REC", cap2: "00000", cap3: "00GD6", module: "Building", statusRaw: "Expired" }),
+    norm.discoveryRecord({ permitNumber: "LDAP23-00156", cap1: "25REC", cap2: "00000", cap3: "00Q95", module: "Building", statusRaw: "Expired" }),
+  ];
+  assert.equal(sameNumber[0].fields.permit_number, sameNumber[1].fields.permit_number);
+  assert.notEqual(sameNumber[0].portal_record_id, sameNumber[1].portal_record_id);
+  assert.equal(attachmentFileUrl(`<script>window.open('/ARLINGTONCO/Report/ShowReport.aspx?report=1')</script>`, "https://aca-prod.accela.com/ARLINGTONCO/FileUpload/AttachmentsList.aspx"), "https://aca-prod.accela.com/ARLINGTONCO/Report/ShowReport.aspx?report=1");
+  assert.equal(attachmentFileUrl(`<a href="/ARLINGTONCO/Logout.aspx">Logout</a>`, "https://aca-prod.accela.com/ARLINGTONCO/FileUpload/AttachmentsList.aspx"), null);
+  const frameUrl = "https://aca-prod.accela.com/ARLINGTONCO/FileUpload/AttachmentsList.aspx?Module=Building&capID1=24REC&capID2=00000&capID3=0004Q";
+  assert.equal(attachmentPostUrl(frameUrl, "AttachmentsList.aspx"), frameUrl);
+  assert.equal(attachmentPostUrl(frameUrl, ""), frameUrl);
+  assert.equal(attachmentPostUrl(frameUrl, "AttachmentsList.aspx?Module=Building&capID1=24REC&capID2=00000&capID3=0004Q"), frameUrl);
+  assert.equal(attachmentPostUrl("https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx", "AttachmentsList.aspx"), null);
+  assert.equal(attachmentPostUrl(frameUrl, "https://example.test/ARLINGTONCO/FileUpload/AttachmentsList.aspx"), null);
+  assert.deepEqual(history.stages[1].children.map((child) => child.status), ["Revisions Required"]);
+  const cancel = parse.parseInspections("Approved - 4 Cancel - 1 <tr><td>Cancel</td><td>Add</td></tr> Approved C. Framing (34252958) Result by: Inspector on 09/18/2026 Cancel C. Final (34299147) Result by: Inspector on 11/03/2026");
+  assert.equal(cancel.length, 2);
+  assert.equal(cancel[1].status, "Cancelled");
+  assert.equal(cancel[1].name, "C. Final");
+  assert.equal(cancel[1].inspectionId, "34299147");
+  assert.equal(JSON.stringify(cancel).includes("\"Add\""), false);
+  assert.equal(JSON.stringify(cancel).includes("Inspector"), false);
+  const comments = parse.parseReviewComments("CB-1 Building A.1 The guardrail is missing Resolved CB-10 Zoning S.1 VOID Open");
+  assert.deepEqual(comments.map((row) => row.id), ["CB-1", "CB-10"]);
+});
+
+function recordPage(module, total, rows) {
+  return { rows, total, pageSize: 10 };
+}
+
+test("discovery walks every page, and a failed section does not clear the sections that were read", async () => {
+  const calls = [];
+  const transport = {
+    async listRecords(module, page) {
+      calls.push(`${module}:${page}`);
+      if (module === "Building" && page === 1) {
+        return recordPage(module, 12, [
+          { permitNumber: "CTBO26-01812", module, cap1: "26REC", cap2: "00000", cap3: "009BF", statusRaw: "Finaled", draft: false },
+          { permitNumber: "26TMP-0000001", module, draft: true },
+        ]);
+      }
+      if (module === "Building") {
+        return recordPage(module, 12, Array.from({ length: 8 }, (_, i) => ({
+          permitNumber: `CTBO26-0000${i}`, module, cap1: "26REC", cap2: "00000", cap3: `009B${i}`, statusRaw: "Finaled", draft: false,
+        })));
+      }
+      return recordPage(module, 1, [
+        { permitNumber: "COFO26-00417", module: "Zoning", cap1: "26REC", cap2: "00000", cap3: "00DW4", statusRaw: "Finaled", draft: false },
+      ]);
+    },
+    async readPermit() {
+      return {
+        header: { statusRaw: "Finaled", expirationRaw: "05/03/2027", reviewType: "116" },
+        info: [{ label: "Address", value: "4300 WILSON BLVD 220" }, { label: "Owner", value: "NDH II POINT LLC" }, { label: "Email", value: "hidden@example.com" }],
+        workflow: { recognized: true, expanded: true, stages: [{ name: "Inspection", previouslyActive: false, children: [] }] },
+        reviews: { present: true, complete: true, rows: [{ id: "CB-1", status: "Accepted", body: "Accepted is a review decision", cycle: 2 }] },
+        files: {
+          read: true, complete: false, error: "attachment pages were not all read",
+          folders: [{ key: "eplan:approved", name: "Approved Documents", parent: "eplan" }],
+          documents: [
+            { portalFileId: "eplan:2831043", folderKey: "eplan:approved", folderName: "Approved Documents", name: "Review Results Letter 7/24/2026", rawDate: "24/07/2026", dateKind: "eplan-grid", downloadable: true },
+            { portalFileId: "eplan-listed:supporting:0:report.pdf", folderKey: "eplan:plans:supporting", folderName: "Supporting Documents", name: "report.pdf", rawDate: "11/16/2026", dateKind: "accela", downloadable: false },
+          ],
+        },
+      };
+    },
+  };
+  const adapter = createArlingtonAdapter({ transport });
+  const discovered = await adapter.discover();
+  assert.deepEqual(calls, ["Building:1", "Building:2", "Zoning:1"]);
+  assert.equal(discovered.complete, false);
+  assert.ok(discovered.records.some((r) => r.portal_record_id === "26REC-00000-009BF|Building"));
+  assert.equal(discovered.records.some((r) => String(r.fields.permit_number).includes("TMP")), false);
+
+  const { sections } = await adapter.fetchPermit(discovered.records[0]);
+  assert.equal(sections.status.fields.status, "finaled");
+  assert.equal(sections.status.fields.status_raw, "Finaled");
+  assert.equal(sections.reviews.tables.permit_review_comments[0].fields.status, "Accepted");
+  assert.notEqual(sections.status.fields.status, "approved");
+  assert.equal(sections.files.status, "partial");
+  assert.equal(sections.files.tables.permit_documents[0].key, "eplan:2831043");
+  assert.equal(sections.files.tables.permit_documents[0].fields.uploaded_at, "2026-07-24");
+  assert.equal(sections.files.tables.permit_documents[1].fields.uploaded_at, "2026-11-16");
+  assert.equal(sections.files.tables.permit_documents[1].fields.download_permitted, false);
+  assert.equal(sections.reports.status, "absent");
+  assert.equal(sections.info.fields.owner_org, "NDH II POINT LLC");
+  assert.equal(sections.info.fields.address, "4300 WILSON BLVD 220");
+  const failed = buildBatch({
+    adapterKey: "arlington-accela", portalRecordId: "26REC-00000-009BF|Building",
+    sections: { files: { status: "failed", sourceKind: "html", error: "eplan_gateway_timeout", tables: { permit_documents: [{ key: "gone", hash: "x", fields: {} }] } } },
+  });
+  assert.deepEqual(failed.batch.sections.files.tables, {});
+});
+
+test("file capture downloads one permitted document at a time and skips rows without a download", async () => {
+  const order = [];
+  let active = 0;
+  const transport = {
+    async focusRecord() {},
+    async downloadDocument(doc) {
+      active += 1;
+      assert.equal(active, 1);
+      order.push(doc.portal_file_id);
+      active -= 1;
+      if (doc.portal_file_id.endsWith("bad")) throw Object.assign(new Error("eplan_body_not_pdf"), { code: "portal_changed" });
+      return { buf: PDF, contentType: "application/pdf", endpoint: "eplan_document_stream" };
+    },
+  };
+  const recorded = [];
+  const repo = {
+    async documents() {
+      return [
+        { id: "d1", portal_file_id: "eplan:2831043", file_name: "letter.pdf", download_permitted: true, download_status: "not_requested", size_bytes: null },
+        { id: "d2", portal_file_id: "eplan-listed:report", file_name: "report.pdf", download_permitted: false, download_status: "not_permitted" },
+        { id: "d3", portal_file_id: "eplan:bad", file_name: "bad.pdf", download_permitted: true, download_status: "not_requested", size_bytes: null },
+      ];
+    },
+    async recordDocument(row) { recorded.push(row); return row.status === "stored" ? "stored" : row.status; },
+  };
+  const storage = { async put(path, body, contentType) { return { path, sha256: body.sha256, size: body.size, contentType }; } };
+  const capture = createArlingtonFileCapture({ transport, repo, storage, env: { PERMIT_SYNC_DEEP_MAX_FILES: "10", PERMIT_SYNC_DEEP_MAX_BYTES: "50000000" } });
+  const metrics = await capture({ result: { permit_id: "permit-1" }, job: { id: "job-1", options: {} }, record: {} });
+  assert.deepEqual(order, ["eplan:2831043", "eplan:bad"]);
+  assert.equal(metrics.files_downloaded, 1);
+  assert.equal(metrics.files_failed, 1);
+  assert.equal(recorded.some((r) => r.documentId === "d2"), false);
+  assert.equal(recorded.find((r) => r.documentId === "d1").status, "stored");
+});
+
+test("Accela bodies keep real file types and reject an empty body, HTML, and a type mismatch", () => {
+  assert.equal(classifyPortalBody({ header: PNG, size: PNG.length, contentType: "image/png" }).contentType, "image/png");
+  assert.equal(classifyPortalBody({ header: ZIP, size: ZIP.length, contentType: "application/octet-stream" }).kind, "zip");
+  assert.equal(classifyPortalBody({ header: PDF, size: PDF.length, contentType: "application/octet-stream" }).ok, true);
+  assert.equal(classifyPortalBody({ header: PDF, size: PDF.length, contentType: "application/octet-stream" }).contentType, "application/pdf");
+  assert.equal(classifyPortalBody({ header: Buffer.from("<html>attachment page</html>"), size: 27, contentType: "application/octet-stream" }).error, "html_instead_of_file");
+  assert.equal(classifyPortalBody({ header: PDF, size: PDF.length, contentType: "application/pdf" }).ok, true);
+  assert.equal(classifyPortalBody({ header: Buffer.alloc(0), size: 0, contentType: "application/pdf" }).error, "empty_body");
+  assert.equal(classifyPortalBody({ header: Buffer.from("<!doctype html><html>Sign in</html>"), size: 32, contentType: "text/html" }).error, "html_instead_of_file");
+  assert.equal(classifyPortalBody({ header: PDF, size: PDF.length, contentType: "text/html" }).kind, "pdf");
+  assert.equal(classifyPortalBody({ header: PNG, size: PNG.length, contentType: "application/pdf" }).error, "content_type_mismatch");
+  assert.equal(policy.downloadLimits({}).maxFiles, 10);
+  assert.equal(policy.downloadLimits({}).maxBytes, 50 * 1024 * 1024);
+});
+
+test("Arlington capture has no file or byte cap, resumes after a stop, and does not download a stored file again", async () => {
+  const many = Array.from({ length: 11 }, (_, i) => ({
+    id: `f${i}`,
+    portal_file_id: `eplan:${2800000 + i}`,
+    file_name: i === 1 ? "photo.png" : `sheet-${i}.pdf`,
+    download_permitted: true,
+    download_status: "not_requested",
+    size_bytes: i === 0 ? 60 * 1024 * 1024 : 1024,
+  }));
+  const stored = new Set();
+  const calls = [];
+  let stop = true;
+  const transport = {
+    async focusRecord() {},
+    async downloadDocument(doc) {
+      calls.push(doc.portal_file_id);
+      if (stop && calls.length > 1) throw new ShutdownError();
+      if (String(doc.file_name).endsWith(".png")) return { buf: PNG, contentType: "image/png", endpoint: "accela_attachment" };
+      return { buf: PDF, contentType: "application/pdf", endpoint: "eplan_document_stream" };
+    },
+  };
+  const repo = {
+    async documents() {
+      return many.map((d) => (stored.has(d.id) ? { ...d, download_status: "stored", sha256: "a".repeat(64) } : { ...d }));
+    },
+    async recordDocument(row) {
+      if (row.status === "stored") stored.add(row.documentId);
+      return row.status === "stored" ? "stored" : row.status;
+    },
+  };
+  const storage = { async put(path, body, contentType) { return { path, sha256: body.sha256, size: body.size, contentType }; } };
+  const capture = createArlingtonFileCapture({
+    transport, repo, storage,
+    env: { PERMIT_SYNC_DEEP_MAX_FILES: "10", PERMIT_SYNC_DEEP_MAX_BYTES: String(50 * 1024 * 1024), PERMIT_SYNC_DEEP_MAX_FILE_BYTES: String(200 * 1024 * 1024) },
+  });
+  await assert.rejects(capture({ result: { permit_id: "p" }, job: { id: "j", options: { max_files: 10, max_bytes: 50 * 1024 * 1024 } }, record: {} }), ShutdownError);
+  assert.equal(stored.size, 1);
+  assert.equal(calls.length, 2);
+
+  stop = false;
+  calls.length = 0;
+  const resumed = await capture({ result: { permit_id: "p" }, job: { id: "j", options: {} }, record: {}, heartbeat: async () => true });
+  assert.equal(resumed.files_deferred, 0);
+  assert.equal(resumed.files_downloaded, 10);
+  assert.equal(calls.length, 10);
+  assert.equal(stored.size, 11);
+  const png = calls.find((id) => id.endsWith("1"));
+  assert.equal(png, "eplan:2800001");
+
+  calls.length = 0;
+  const again = await capture({ result: { permit_id: "p" }, job: { id: "j2", options: {} }, record: {} });
+  assert.equal(again.files_downloaded, 0);
+  assert.equal(again.files_deferred, 0);
+  assert.deepEqual(calls, []);
+
+  await assert.rejects(
+    capture({ result: { permit_id: "p" }, job: { id: "j3" }, record: {}, heartbeat: async () => false }),
+    LeaseLostError,
+  );
+});
+
+test("a login page during a download restores the session instead of storing the page", async () => {
+  const transport = {
+    async focusRecord() {},
+    async downloadDocument() {
+      return { buf: Buffer.from("<!doctype html><html>Sign in txtUserId</html>"), contentType: "text/html", endpoint: "accela_attachment" };
+    },
+  };
+  const recorded = [];
+  const repo = {
+    async documents() {
+      return [{ id: "d", portal_file_id: "accela:x", file_name: "a.pdf", download_permitted: true, download_status: "not_requested", size_bytes: 10 }];
+    },
+    async recordDocument(row) { recorded.push(row); return row.status; },
+  };
+  const capture = createArlingtonFileCapture({ transport, repo, storage: { async put() { throw new Error("html must not be stored"); } } });
+  await assert.rejects(capture({ result: { permit_id: "p" }, job: { id: "j" }, record: {} }), (err) => err && err.code === "session_ended");
+  assert.equal(recorded.length, 0);
+});
+
+test("related records keep the permit, type and date and do not treat the header as a record", () => {
+  const rows = parse.parseRelatedRecords(`
+    <table>
+      <tr><td>Record Number</td><td>Record Type</td><td>Date</td><td>View</td></tr>
+      <tr><td><a href="CapDetail.aspx?Module=Zoning&amp;capID1=26REC&amp;capID2=00000&amp;capID3=00DW4">COFO26-00417</a></td><td>Certificate of Occupancy</td><td>06/17/2026</td><td>View</td></tr>
+      <tr><td>FIRE26-00394</td><td>Fire</td><td>07/23/2026</td><td>View</td></tr>
+    </table>`);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].permitNumber, "COFO26-00417");
+  assert.equal(rows[0].recordType, "Certificate of Occupancy");
+  assert.equal(rows[0].dateRaw, "06/17/2026");
+  assert.equal(rows[0].module, "Zoning");
+  assert.equal(rows[1].recordType, "Fire");
+  const inspections = parse.parseInspections(`
+    <div>Completed (2) Approved - 1; Rejected - 1
+      Approved C. Framing (34252958) Result on 09/18/2026 at 12:52 PM
+      Rejected C. Ceiling Close-in (34264588) Result on 09/30/2026 at 09:37 AM
+      You have not added any inspections.
+    </div>`);
+  assert.equal(inspections.length, 2);
+  assert.equal(inspections[0].status, "Approved");
+  assert.equal(inspections[0].name, "C. Framing");
+  assert.equal(inspections[0].dateRaw, "09/18/2026");
+  assert.equal(parse.inspectionExpected(`<div>Completed (8)</div>`), 8);
+  const abbreviated = parse.parseInspections(`
+    <div>Completed (2) NOTE - 1; REJ - 1
+      You have not added any inspections.
+      REJ C. Wall Close-in (32545038) Result by: STH on 06/08/2022 at 12:00 PM
+      NOTE C. Wall Close-in (32545563) Result by: STH on 06/09/2022 at 12:00 PM
+    </div>`);
+  assert.equal(abbreviated.length, 2);
+  assert.equal(abbreviated[0].status, "Rejected");
+  assert.equal(abbreviated[0].name, "C. Wall Close-in");
+  assert.equal(abbreviated[0].inspectionId, "32545038");
+  assert.equal(abbreviated[0].dateRaw, "06/08/2022");
+  assert.equal(abbreviated[1].status, "Note");
+  assert.equal(abbreviated[1].inspectionId, "32545563");
+  const history = parse.parseProcessingStatus(`
+    Previously Active Collapse Application Submittal
+    Due on 12/31/9999, assigned to OnBase Plan Review Marked as In Progress on 05/21/2024 by OnBase Plan Review
+    Previously Active Collapse Completeness Check
+    Due on 12/31/9999, assigned to Pierre Johnson Marked as Accepted Fees Due on 06/05/2024 by OnBase Plan Review
+    Complete Collapse Inspection
+    Due on 03/20/2025, assigned to Pierre Johnson Marked as Plan Set Ready on 03/20/2025 by OnBase Plan Review
+    Due on 12/31/9999, assigned to Pierre Johnson Marked as Finaled on 05/15/2026 by Jon McDonald`);
+  assert.equal(history.stages[0].previouslyActive, true);
+  assert.equal(history.stages[2].complete, true);
+  const tasks = norm.taskItems(history.stages);
+  assert.equal(tasks.length, 4);
+  assert.equal(tasks[0].fields.due_at, null);
+  assert.equal(tasks[0].fields.group_name, "OnBase Plan Review");
+  assert.equal(tasks[0].fields.status, "In Progress");
+  assert.equal(tasks[1].fields.group_name, null);
+  assert.equal(tasks[1].fields.status, "Accepted Fees Due");
+  assert.equal(tasks[3].fields.status, "Finaled");
+  assert.equal(norm.workflowItems(history.stages)[2].fields.state, "Complete");
+});
+
+test("inspections, related records and project information stay out of the official status", async () => {
+  const adapter = createArlingtonAdapter({
+    transport: {
+      async readPermit() {
+        return {
+          header: { statusRaw: "Finaled", expirationRaw: "05/03/2027", reviewType: "116" },
+          module: "Building",
+          info: [{ label: "Address", value: "4300 WILSON BLVD" }],
+          related: {
+            read: true,
+            rows: [
+              { permitNumber: "CTBO26-01812", module: "Building", cap1: "26REC", cap2: "00000", cap3: "009BF", statusRaw: "Finaled" },
+              { permitNumber: "COFO26-00417", module: "Zoning", cap1: "26REC", cap2: "00000", cap3: "00DW4", statusRaw: "Finaled" },
+            ],
+          },
+          projectInfo: { read: true, fields: [{ label: "Project Status", value: "Permit Issued" }, { label: "Review Type", value: "116" }] },
+          inspections: { read: true, rows: [{ name: "Final Building", status: "Finaled", dateRaw: "11/16/2026" }] },
+          workflow: { recognized: true, expanded: true, stages: [{ name: "Final Review", previouslyActive: true, children: [{ status: "Approved", statusDateRaw: "07/24/2026", dueRaw: "12/31/9999", assignee: "OnBase Plan Review", index: 0 }] }] },
+          reviews: { present: true, complete: true, rows: [{ id: "CB-10", status: "VOID Open", body: "void", cycle: 1 }] },
+          files: { read: true, complete: true, documents: [], folders: [], expectedDocuments: 0 },
+        };
+      },
+    },
+  });
+  const { sections } = await adapter.fetchPermit({ portal_record_id: "26REC-00000-009BF|Building" });
+  assert.equal(sections.status.fields.status, "finaled");
+  assert.equal(sections.status.fields.status_raw, "Finaled");
+  const related = sections.info.raw.groups.find((g) => g.title === "Related Records");
+  assert.deepEqual(related.rows.map((r) => r.permitNumber), ["COFO26-00417"]);
+  assert.equal(sections.info.raw.groups.find((g) => g.title === "Project Information").fields[0].label, "ePlan Project Status");
+  assert.equal(sections.tasks.tables.permit_tasks.some((t) => t.fields.workflow_portal_id === "Inspections"), true);
+  assert.equal(sections.tasks.tables.permit_tasks[0].fields.due_at, null);
+  assert.equal(sections.workflows.tables.permit_workflows[0].fields.state, "Previously active");
+  assert.equal(sections.files.status, "ok");
+});
+
+test("a daily Arlington source is enqueued by the shared scheduler and does not enable DC", async () => {
+  const { createDeepDb } = require("./helpers/permit-sync-deep");
+  const h = await createDeepDb();
+  const adminId = "70000000-0000-4000-8000-000000000001";
+  const ownerId = "70000000-0000-4000-8000-000000000002";
+  const dcId = "70000000-0000-4000-8000-0000000000d1";
+  const arlingtonId = "70000000-0000-4000-8000-0000000000a1";
+  const envelope = '{"pc_v":"1","iv":"aXY=","at":"YXQ=","ct":"Y3Q="}';
+  await h.db.query(`INSERT INTO auth.users (id, email) VALUES ($1, $2), ($3, $4)`, [adminId, "a@test.invalid", ownerId, "o@test.invalid"]);
+  await h.db.query(`INSERT INTO public.profiles (user_id) VALUES ($1), ($2) ON CONFLICT (user_id) DO NOTHING`, [adminId, ownerId]);
+  await h.db.query(`INSERT INTO public.user_roles (user_id, role) VALUES ($1, 'admin')`, [adminId]);
+  await h.db.query(
+    `INSERT INTO public.portal_credentials (id, user_id, jurisdiction, portal_username, portal_password, permit_number)
+     VALUES ($1, $3, 'Washington DC - ProjectDox', 'dc-acct@example.test', $4, 'B1'),
+            ($2, $3, 'Arlington County - Accela', 'arl-acct@example.test', $4, 'CTBO26-01812')`,
+    [dcId, arlingtonId, ownerId, envelope],
+  );
+  const admin = (sql, params = []) => h.db.transaction(async (tx) => {
+    await tx.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [adminId]);
+    await tx.exec(`SET LOCAL ROLE authenticated`);
+    return (await tx.query(sql, params)).rows;
+  });
+  await admin(`SELECT admin_set_permit_sync_source($1, 'dc-projectdox', false, '{}'::jsonb)`, [dcId]);
+  await admin(`SELECT admin_set_permit_sync_source($1, 'arlington-accela', false, '{}'::jsonb)`, [arlingtonId]);
+  const schedule = { frequency: "daily", time: "06:00", timezone: "America/New_York" };
+  const saved = (await admin(
+    `SELECT public.admin_set_permit_sync_schedule(p_credential_id => $1, p_enabled => $2, p_schedule => $3::jsonb, p_deep_defaults => $4::jsonb, p_max_attempts => $5) AS r`,
+    [arlingtonId, true, JSON.stringify(schedule), null, null],
+  ))[0].r;
+  assert.equal(saved.automation_enabled, true);
+  assert.equal(saved.status, "active");
+  await h.db.query(`UPDATE permit_sync_sources SET schedule_enabled_at = now() - interval '1 day', last_scheduled_at = NULL WHERE credential_id = $1`, [arlingtonId]);
+  assert.equal(await h.svc(`SELECT enqueue_permit_sync_runs()`), 1);
+  assert.equal(await h.svc(`SELECT enqueue_permit_sync_runs()`), 0);
+  const jobs = (await h.db.query(`SELECT adapter_key, trigger, worker_mode, status FROM permit_sync_jobs`)).rows;
+  assert.deepEqual(jobs.map((j) => j.adapter_key), ["arlington-accela"]);
+  assert.equal(jobs[0].trigger, "scheduled");
+  assert.equal(jobs[0].worker_mode, "deep");
+  const dc = (await h.db.query(`SELECT automation_enabled FROM permit_sync_sources WHERE credential_id = $1`, [dcId])).rows[0];
+  assert.equal(dc.automation_enabled, false);
+});
+
+test("Arlington uses its own lock and does not change the DC download block or numeric scope", async () => {
+  assert.equal(lock.portalForUrl("https://aca-prod.accela.com/ARLINGTONCO/Dashboard.aspx"), "arlington");
+  assert.equal(lock.portalForUrl("https://aca-prod.accela.com/OTHER/Dashboard.aspx"), null);
+  assert.equal(lock.portalForUrl("https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan"), "arlington");
+  assert.equal(lock.isDcPortalUrl("https://aca-prod.accela.com/ARLINGTONCO"), false);
+  assert.equal(lock.portalForUrl("https://washington-dc-us.avolvecloud.com"), "dc");
+  assert.deepEqual(downloadDecision({ adapterKey: "dc-projectdox", env: { PERMIT_SYNC_DOWNLOADS_ENABLED: "true" }, settings: { download_permitted: true }, accountDownload: true }), { download: false, reason: "dc_account_download_disabled" });
+
+  const full = { PERMIT_SYNC_WORKER_ENABLED: "true", PERMIT_SYNC_LIVE_PORTAL_APPROVED: "A-3", SUPABASE_URL: "u", SUPABASE_SERVICE_ROLE_KEY: "k", PORTAL_CREDENTIALS_ENCRYPTION_KEY: "x", PERMIT_SYNC_MODE: "deep" };
+  assert.equal(worker.startupCheck({ ...full, PERMIT_SYNC_ONLY_PORTAL_RECORD_IDS: "B2407514" }).ok, false);
+  assert.equal(worker.startupCheck({ ...full, PERMIT_SYNC_ONLY_PORTAL_RECORD_IDS: "11105,arlington-accela:26REC-00000-009BF|Building" }).ok, true);
+  assert.deepEqual(worker.scopeForAdapter(["11105", "arlington-accela:26REC-00000-009BF|Building"], "dc-projectdox"), ["11105"]);
+  assert.deepEqual(worker.scopeForAdapter(["11105", "arlington-accela:26REC-00000-009BF|Building"], "arlington-accela"), ["26REC-00000-009BF|Building"]);
+
+  process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY = process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY || Buffer.alloc(32, 7).toString("base64");
+  const enc = require("../app/services/portal-credentials/portal-credentials-crypto").encryptPortalPassword("secret");
+  const locks = [];
+  const open = worker.buildOpenAdapter({
+    supabase: {
+      from(table) {
+        const chain = {
+          select() { return chain; }, eq() { return chain; },
+          async single() {
+            if (table === "portal_credentials") return { data: { portal_username: "acct", portal_password: enc, login_url: "https://evil.example/login" }, error: null };
+            return { data: { settings: {} }, error: null };
+          },
+        };
+        return chain;
+      },
+    },
+    env: { PERMIT_SYNC_MODE: "json" },
+    launchContext: async () => { throw new Error("browser should be created by the transport"); },
+    createTransport: async () => { throw new Error("DC transport must not open an Arlington job"); },
+    createArlingtonTransport: async (opts) => {
+      assert.equal(opts.loginUrl, null);
+      return { close: async () => {}, listRecords: async () => ({ rows: [], total: 0, pageSize: 10 }), readPermit: async () => ({}) };
+    },
+    lock: async (a) => { locks.push(a.portal); },
+  });
+  const session = await open({ adapter_key: "arlington-accela", credential_id: "c1" });
+  assert.equal(session.adapter.key, "arlington-accela");
+  assert.deepEqual(locks, ["arlington"]);
+  assert.equal(typeof session.afterPermit, "function");
+  await session.close();
+});
+
+test("saved Arlington discovery is reused without opening My Records", async () => {
+  let calls = 0;
+  const adapter = createArlingtonAdapter({
+    transport: { async listRecords() { calls += 1; return { rows: [], total: 0, pageSize: 10 }; } },
+    catalog: {
+      discovery_complete: true,
+      expected_total: 77,
+      discovered: [{ portal_record_id: "26REC-00000-009BF|Building", fields: { permit_number: "CTBO26-01812" } }],
+    },
+  });
+  const found = await adapter.discover();
+  assert.equal(calls, 0);
+  assert.equal(found.reused, true);
+  assert.equal(found.complete, true);
+  assert.equal(found.records.length, 1);
+  assert.equal(found.records[0].portal_record_id, "26REC-00000-009BF|Building");
+});
+
+test("an incomplete discovery checkpoint still has to list the portal", async () => {
+  let calls = 0;
+  const adapter = createArlingtonAdapter({
+    transport: {
+      async listRecords() {
+        calls += 1;
+        return null;
+      },
+    },
+    catalog: { discovery_complete: false, discovered: [{ portal_record_id: "26REC-00000-009BF|Building", fields: {} }] },
+  });
+  await assert.rejects(adapter.discover(), (err) => err && err.code === "portal_changed");
+  assert.equal(calls, 1);
+});
+
+test("Arlington pace matches the shared throttle gap and backs off without sending the next request", async () => {
+  const { createAdaptivePace, limitFromStatus, challengeText } = require("../permit-sync/adapters/arlington-accela/pace");
+  const { recordsNavigation, resumePlan, cooldownRemaining } = require("../permit-sync/adapters/arlington-accela/resume");
+  let clock = 0;
+  const slept = [];
+  const pace = createAdaptivePace({
+    minIntervalMs: 1500,
+    maxIntervalMs: 8000,
+    slowMs: 12000,
+    now: () => clock,
+    sleep: async (ms) => { slept.push(ms); clock += ms; },
+  });
+  await pace.wait();
+  assert.deepEqual(slept, []);
+  clock += 10000;
+  pace.note(10000);
+  await pace.wait();
+  assert.deepEqual(slept, []);
+  pace.note(13000);
+  assert.equal(pace.interval(), 3000);
+  clock += 1000;
+  await pace.wait();
+  assert.deepEqual(slept, [2000]);
+  const limited = limitFromStatus({
+    status: 429,
+    resourceType: "document",
+    retryAfter: "30",
+    url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx",
+  });
+  assert.equal(limited.code, "rate_limited");
+  assert.equal(limited.retryAfterSeconds, 30);
+  assert.equal(limitFromStatus({ status: 429, resourceType: "document", url: "https://performance.radar.cloudflare.com/beacon" }), null);
+  assert.equal(limitFromStatus({ status: 200, resourceType: "document", url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx" }), null);
+  assert.equal(challengeText("Just a moment..."), true);
+  pace.hold(limited);
+  await assert.rejects(pace.wait(), (err) => err === limited);
+  assert.equal(recordsNavigation({ url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/MyRecordsCap.aspx", moduleOpen: true }), "ready");
+  assert.equal(recordsNavigation({ url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/MyRecordsCap.aspx", moduleOpen: false }), "expand");
+  assert.equal(recordsNavigation({ url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx", moduleOpen: false }), "reload");
+  const prior = {
+    discovery_complete: true,
+    expected_total: 77,
+    discovered: [
+      { portal_record_id: "26REC-00000-009BF|Building", fields: { permit_number: "CTBO26-01812" } },
+      { portal_record_id: "26REC-00000-00001|Zoning", fields: { permit_number: "Z1" } },
+    ],
+    done: ["26REC-00000-009BF|Building", "26REC-00000-00001|Zoning"],
+    portal_cooldown_until: new Date(clock + 5000).toISOString(),
+  };
+  const again = resumePlan(prior, { keepDone: true, redo: ["26REC-00000-009BF|Building"] });
+  assert.equal(again.discovery_complete, true);
+  assert.deepEqual(again.done, ["26REC-00000-00001|Zoning"]);
+  assert.equal(again.discovered.length, 2);
+  assert.equal(resumePlan({ discovery_complete: false, discovered: prior.discovered }), null);
+  assert.equal(cooldownRemaining(prior, Date.parse(prior.portal_cooldown_until) - 1000), 1000);
+  assert.equal(cooldownRemaining(prior, Date.parse(prior.portal_cooldown_until) + 1), 0);
+});
+
+test("Arlington cooldown refuses a browser and a saved catalog skips a new listing", async () => {
+  process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY = process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY || Buffer.alloc(32, 7).toString("base64");
+  const enc = require("../app/services/portal-credentials/portal-credentials-crypto").encryptPortalPassword("secret");
+  const saved = {
+    discovery_complete: true,
+    expected_total: 77,
+    discovered: [{ portal_record_id: "26REC-00000-009BF|Building", fields: { permit_number: "CTBO26-01812" } }],
+    portal_cooldown_until: new Date(Date.now() + 600000).toISOString(),
+  };
+  function supabaseFor(tableCheckpoint) {
+    return {
+      from(table) {
+        const chain = {
+          select() { return chain; },
+          eq() { return chain; },
+          order() { return chain; },
+          limit() { return chain; },
+          then(resolve) {
+            resolve({ data: table === "permit_sync_jobs" ? [{ checkpoint: tableCheckpoint }] : [], error: null });
+          },
+          async single() {
+            if (table === "portal_credentials") return { data: { portal_username: "acct", portal_password: enc, login_url: "https://aca-prod.accela.com/ARLINGTONCO/Login.aspx" }, error: null };
+            return { data: { settings: {} }, error: null };
+          },
+        };
+        return chain;
+      },
+    };
+  }
+  const blocked = worker.buildOpenAdapter({
+    supabase: supabaseFor(saved),
+    env: { PERMIT_SYNC_MODE: "deep" },
+    launchContext: async () => { throw new Error("browser opened during cooldown"); },
+    createArlingtonTransport: async () => { throw new Error("transport opened during cooldown"); },
+    lock: async () => {},
+  });
+  await assert.rejects(blocked({ adapter_key: "arlington-accela", credential_id: "c1", checkpoint: {} }), (err) => err && err.code === "rate_limited");
+
+  let listed = 0;
+  const open = worker.buildOpenAdapter({
+    supabase: supabaseFor({ ...saved, portal_cooldown_until: new Date(Date.now() - 1000).toISOString() }),
+    env: { PERMIT_SYNC_MODE: "deep" },
+    launchContext: async () => { throw new Error("browser should be created by the transport"); },
+    createArlingtonTransport: async () => ({
+      close: async () => {},
+      async listRecords() { listed += 1; return { rows: [], total: 0, pageSize: 10 }; },
+      async readPermit() { return {}; },
+    }),
+    lock: async () => {},
+  });
+  const session = await open({ adapter_key: "arlington-accela", credential_id: "c1", checkpoint: {} });
+  const found = await session.adapter.discover();
+  assert.equal(listed, 0);
+  assert.equal(found.reused, true);
+  assert.equal(found.records[0].portal_record_id, "26REC-00000-009BF|Building");
+  await session.close();
+});

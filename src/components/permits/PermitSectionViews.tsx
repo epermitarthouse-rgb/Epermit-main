@@ -1,12 +1,12 @@
-import React from "react";
+import React, { type ReactNode } from "react";
 import { AlertBanner, StatusPill, type StatusTone } from "@/components/design/ProductPrimitives";
-import { SimpleTable, SourcesView, formatTimestamp } from "@/components/permits/PermitRepositoryViews";
+import { SimpleTable, SourcesView, formatPortalDate, formatTimestamp } from "@/components/permits/PermitRepositoryViews";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { currentRows, sectionLabel, type PermitDetail, type ReportExportPaths } from "@/lib/centralPermits";
 import { reportExportTarget } from "@/lib/permitObjectOpen";
 import {
-  DC_SECTION_SOURCES,
+  sectionSources,
   EXTRACTION_STATUS_LABEL,
   INFO_FIELD_LABELS,
   PERMIT_SECTIONS,
@@ -129,8 +129,44 @@ function noDataMessage(state: Row | null, what: string): string {
 
 // ---- Tasks ------------------------------------------------------------------
 
-export function TasksSectionView({ tasks, state }: { tasks: Row[]; state: Row | null; snapshots?: Row[] }) {
+const TASK_COLUMNS: Array<[string, (r: Row) => ReactNode]> = [
+  ["Task", (r) => dash(r.name)],
+  ["Group", (r) => dash(r.group_name)],
+  ["Status", (r) => dash(r.status)],
+  ["Accepted", (r) => yesNo(r.accepted)],
+  ["Assigned to this account", (r) => yesNo(r.assigned_to_current_account)],
+  ["Started", (r) => formatPortalDate(r.started_at)],
+  ["Due", (r) => formatPortalDate(r.due_at)],
+  ["Completed", (r) => formatPortalDate(r.completed_at)],
+];
+
+export function TasksSectionView({ tasks, state, grouped = false }: { tasks: Row[]; state: Row | null; snapshots?: Row[]; grouped?: boolean }) {
   const visible = currentRows(tasks);
+  if (grouped) {
+    const byStage = new Map<string, Row[]>();
+    for (const task of visible) {
+      const stage = str(task.workflow_portal_id) || "Processing Status";
+      byStage.set(stage, [...(byStage.get(stage) ?? []), task]);
+    }
+    const inspections = byStage.get("Inspections") ?? [];
+    const stages = [...byStage.entries()].filter(([stage]) => stage !== "Inspections");
+    return (
+      <div className="space-y-4">
+        <SectionStatusLine state={state} />
+        <h4 className="text-sm font-medium">Processing Status</h4>
+        {stages.map(([stage, rows]) => (
+          <div key={stage} className="space-y-2">
+            <h5 className="text-sm font-medium">{stage}</h5>
+            <SimpleTable empty="" rows={rows} columns={TASK_COLUMNS} />
+          </div>
+        ))}
+        {stages.length ? null : <Muted>The portal listed no processing-status history.</Muted>}
+        <h4 className="text-sm font-medium">Inspections</h4>
+        {inspections.length ? <SimpleTable empty="" rows={inspections} columns={TASK_COLUMNS} /> : <Muted>The portal listed no inspections.</Muted>}
+        {tasks.length > visible.length ? <p className="text-xs text-muted-foreground">{tasks.length - visible.length} earlier task rows are no longer listed on the portal (kept as history).</p> : null}
+      </div>
+    );
+  }
   return (
     <div className="space-y-4">
       <SectionStatusLine state={state} />
@@ -138,16 +174,7 @@ export function TasksSectionView({ tasks, state }: { tasks: Row[]; state: Row | 
         <SimpleTable
           empty=""
           rows={visible}
-          columns={[
-            ["Task", (r) => dash(r.name)],
-            ["Group", (r) => dash(r.group_name)],
-            ["Status", (r) => dash(r.status)],
-            ["Accepted", (r) => yesNo(r.accepted)],
-            ["Assigned to this account", (r) => yesNo(r.assigned_to_current_account)],
-            ["Started", (r) => formatTimestamp(r.started_at)],
-            ["Due", (r) => formatTimestamp(r.due_at)],
-            ["Completed", (r) => formatTimestamp(r.completed_at)],
-          ]}
+          columns={TASK_COLUMNS}
         />
       ) : (
         <Muted>{noDataMessage(state, "open tasks")}</Muted>
@@ -190,7 +217,7 @@ function FileGroupRows({ group, onView, busyId }: { group: FileGroup; onView?: (
                 <li key={str(v.id)} className="flex flex-wrap items-center gap-2" data-file-version>
                   <span>{versionLabel(v.version)}</span>
                   <span>{dash(v.file_status)}</span>
-                  <span>{formatTimestamp(v.uploaded_at)}</span>
+                  <span>{formatPortalDate(v.uploaded_at)}</span>
                   <FileViewAction doc={v} onView={onView} busy={busyId === str(v.id)} />
                 </li>
               ))}
@@ -202,7 +229,7 @@ function FileGroupRows({ group, onView, busyId }: { group: FileGroup; onView?: (
       <td className="py-2 pr-3">{dash(d.file_status)}</td>
       <td className="py-2 pr-3 whitespace-nowrap">{formatBytes(d.size_bytes)}</td>
       <td className="py-2 pr-3">{dash(d.page_count)}</td>
-      <td className="py-2 pr-3 whitespace-nowrap">{formatTimestamp(d.uploaded_at)}</td>
+      <td className="py-2 pr-3 whitespace-nowrap">{formatPortalDate(d.uploaded_at)}</td>
       <td className="py-2">
         <FileViewAction doc={d} onView={onView} busy={busyId === str(d.id)} />
       </td>
@@ -318,6 +345,23 @@ export function StatusSectionView({ permit, state, snapshots }: { permit: Row; s
   const summary = (permit.summary ?? {}) as Row;
   const byGroup = (Array.isArray(summary.unresolved_by_group) ? summary.unresolved_by_group : []) as Row[];
   const owner = statusOwner(payload, permit, snapshots);
+  const header = payload && typeof payload.header === "object" && payload.header ? (payload.header as Row) : null;
+  if (header) {
+    return (
+      <div className="space-y-4">
+        <SectionStatusLine state={state} />
+        <InfoFieldList
+          fields={[
+            ["Record status", dash(header.statusRaw) || dash(permit.status_raw)],
+            ["Expiration", dash(header.expirationRaw) || formatTimestamp(permit.project_end_date)],
+            ["Review type", dash(header.reviewType) || dash(permit.review_type)],
+            ["Module", dash(header.module)],
+            ["Unresolved comments", dash(permit.unresolved_comments)],
+          ]}
+        />
+      </div>
+    );
+  }
   return (
     <div className="space-y-4">
       <SectionStatusLine state={state} />
@@ -360,11 +404,13 @@ export function WorkflowsSectionView({
   state,
   snapshots,
   part = "all",
+  heading,
 }: {
   workflows: Row[];
   state: Row | null;
   snapshots: Row[];
   part?: "all" | "workflows" | "steps";
+  heading?: string;
 }) {
   const visible = currentRows(workflows);
   const steps = statusSubWorkflows(latestSnapshot(snapshots, "status")?.payload);
@@ -372,7 +418,7 @@ export function WorkflowsSectionView({
     <div className="space-y-4">
       {part !== "steps" ? (
       <div className="space-y-2">
-        <h4 className="text-sm font-medium">Workflows</h4>
+        <h4 className="text-sm font-medium">{heading || "Workflows"}</h4>
         <SectionStatusLine state={state} />
         {visible.length ? (
           <SimpleTable
@@ -385,9 +431,9 @@ export function WorkflowsSectionView({
               ["Current activity", (r) => dash(r.current_activity)],
               ["Coordinator group", (r) => dash(r.coordinator_group)],
               ["Version", (r) => [str(r.version_num), str(r.version_title)].filter(Boolean).join(" · ") || "—"],
-              ["Started", (r) => formatTimestamp(r.started_at)],
-              ["Updated", (r) => formatTimestamp(r.portal_updated_at)],
-              ["Completed", (r) => formatTimestamp(r.completed_at)],
+              ["Started", (r) => formatPortalDate(r.started_at)],
+              ["Updated", (r) => formatPortalDate(r.portal_updated_at)],
+              ["Completed", (r) => formatPortalDate(r.completed_at)],
             ]}
           />
         ) : (
@@ -434,6 +480,45 @@ export function InfoSectionView({ permit, state, snapshots }: { permit: Row; sta
   const snap = latestSnapshot(snapshots, "info");
   const payload = (snap?.payload ?? null) as Row | null;
   const portalFields = readPortalFields(payload);
+  const groups = Array.isArray(payload?.groups) ? (payload.groups as Row[]) : [];
+  if (groups.length) {
+    return (
+      <div className="space-y-4">
+        <SectionStatusLine state={state} />
+        {groups.map((group) => {
+          const title = str(group.title) || "Details";
+          const fields = Array.isArray(group.fields)
+            ? (group.fields as Row[]).map((row) => [str(row.label), formatInfoFieldValue(str(row.label), row.value)] as [string, string]).filter((row) => row[0])
+            : [];
+          const rows = Array.isArray(group.rows) ? (group.rows as Row[]) : null;
+          return (
+            <section key={title} className="space-y-2">
+              <h4 className="text-sm font-medium">{title}</h4>
+              {fields.length ? <InfoFieldList fields={fields} /> : null}
+              {rows ? (
+                rows.length ? (
+                  <SimpleTable
+                    empty=""
+                    rows={rows}
+                    columns={[
+                      ["Permit", (r) => dash(r.permitNumber)],
+                      ["Type", (r) => dash(r.recordType)],
+                      ["Module", (r) => dash(r.module)],
+                      ["Status", (r) => dash(r.statusRaw)],
+                      ["Date", (r) => dash(r.dateRaw)],
+                    ]}
+                  />
+                ) : (
+                  <Muted>{`The portal listed no ${title.toLowerCase()}.`}</Muted>
+                )
+              ) : null}
+              {!fields.length && !rows ? <Muted>The portal listed no fields in this section.</Muted> : null}
+            </section>
+          );
+        })}
+      </div>
+    );
+  }
   const known = new Set([...INFO_FIELD_LABELS.map(([k]) => k), "portalFields"]);
   const extra = payload ? Object.keys(payload).filter((k) => !known.has(k)).sort() : [];
   const fields: Array<[string, string]> = portalFields.length
@@ -694,11 +779,11 @@ export function ReviewsSectionView({ comments, responses, state }: { comments: R
                 {d.cards.map(({ comment: c, thread }) => (
                   <li key={str(c.id)} className="rounded-md border border-border/60 bg-background p-3" data-review-comment>
                     <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                      <span className="font-mono">Ref #{str(c.ref_number) || "?"}</span>
+                      <span className="font-mono">{c.ref_number != null && str(c.ref_number) ? `Ref #${str(c.ref_number)}` : str(c.portal_comment_key) || str(c.comment_type) || "Ref #?"}</span>
                       {c.status ? <StatusPill tone={isUnresolved(c.status) ? "warn" : "default"}>{str(c.status)}</StatusPill> : null}
                       {c.comment_type ? <span>{str(c.comment_type)}</span> : null}
                       {c.reviewer_role ? <span>{str(c.reviewer_role)}</span> : null}
-                      <span>{formatTimestamp(c.reviewed_at)}</span>
+                      <span>{formatPortalDate(c.reviewed_at)}</span>
                       {c.response_required === true ? <span>Response required</span> : null}
                       {c.file_name ? <span>File: {str(c.file_name)}</span> : null}
                     </div>
@@ -730,7 +815,7 @@ export function ReviewsSectionView({ comments, responses, state }: { comments: R
 // ---- Diagnostics (platform admins only) ----------------------------------------
 
 /** Extraction status, where the data came from, which job wrote it, and when. */
-export function SectionProvenance({ section, state, snapshots }: { section: PermitSection; state: Row | null; snapshots: Row[] }) {
+export function SectionProvenance({ section, state, snapshots, adapterKey }: { section: PermitSection; state: Row | null; snapshots: Row[]; adapterKey?: string }) {
   const cls = classifySectionState(state);
   const snaps = snapshotsFor(snapshots, section);
   const latest = snaps[0] ?? null;
@@ -745,7 +830,7 @@ export function SectionProvenance({ section, state, snapshots }: { section: Perm
         fields={[
           ["Stored status", dash(state?.status)],
           ["Source kind", dash(state?.source_kind ?? latest?.source_kind)],
-          ["Source route", <span className="text-xs">{DC_SECTION_SOURCES[section].join(" · ")}</span>],
+          ["Source route", <span className="text-xs">{sectionSources(adapterKey)[section].join(" · ")}</span>],
           ["Job (run) id", latest?.run_id ? <Mono>{str(latest.run_id)}</Mono> : "—"],
           ["Captured at", formatTimestamp(latest?.captured_at)],
           ["Snapshot id", latest ? <Mono>{str(latest.id)}</Mono> : "—"],
@@ -790,8 +875,8 @@ export function PermitProvenance({ permit, snapshots, sources }: { permit: Row; 
     <FieldList
       fields={[
         ["Adapter", dash(permit.adapter_key)],
-        ["Portal project id", dash(permit.portal_record_id)],
-        ["Portal page (open from the DC dashboard)", <Mono>{dcProjectPageUrl(permit.portal_record_id)}</Mono>],
+        ["Portal record id", dash(permit.portal_record_id)],
+        [String(permit.adapter_key) === "arlington-accela" ? "Accela record" : "Portal page (open from the DC dashboard)", String(permit.adapter_key) === "arlington-accela" ? <Mono>{dash(permit.portal_record_id)}</Mono> : <Mono>{dcProjectPageUrl(permit.portal_record_id)}</Mono>],
         ["Sync jobs that wrote snapshots", runIds.length ? <span className="space-y-1">{runIds.map((id) => <Mono key={id}>{id} </Mono>)}</span> : "—"],
         ["Portal accounts listing it", String(sources.length)],
         ["First seen", formatTimestamp(permit.first_seen_at)],
@@ -830,7 +915,7 @@ export function PermitDiagnosticsView({ isAdmin, detail }: { isAdmin: boolean; d
       </DiagnosticsBlock>
       <DiagnosticsBlock title="Section sources and hashes">
         <div className="space-y-3">
-          {PERMIT_SECTIONS.map((s) => <SectionProvenance key={s} section={s} state={states.get(s) ?? null} snapshots={detail.snapshots} />)}
+          {PERMIT_SECTIONS.map((s) => <SectionProvenance key={s} section={s} state={states.get(s) ?? null} snapshots={detail.snapshots} adapterKey={str(detail.permit.adapter_key)} />)}
         </div>
       </DiagnosticsBlock>
       <DiagnosticsBlock title="Portal accounts">

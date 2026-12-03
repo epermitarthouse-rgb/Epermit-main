@@ -28,6 +28,20 @@ export const PERMIT_QUEUE_TAB_LABELS: Record<PermitQueueTab, string> = {
   reviews: 'Reviews',
 };
 
+/** Arlington Accela names for the same six tabs. Other adapters keep the DC labels. */
+export const ARLINGTON_TAB_LABELS: Record<PermitQueueTab, string> = {
+  tasks: 'Processing Status',
+  files: 'Documents',
+  status: 'Record Status',
+  info: 'Record Details',
+  reports: 'Reports',
+  reviews: 'Review Comments',
+};
+
+export function queueTabLabel(adapterKey: unknown, tab: PermitQueueTab): string {
+  return String(adapterKey ?? '') === 'arlington-accela' ? ARLINGTON_TAB_LABELS[tab] : PERMIT_QUEUE_TAB_LABELS[tab];
+}
+
 // ---- List: filters and paging ----------------------------------------------
 
 export type LinkedFilter = 'all' | 'linked' | 'unlinked';
@@ -315,7 +329,11 @@ export interface ReviewCycleGroup {
   unresolved: number;
 }
 
-export const isUnresolved = (status: unknown): boolean => /unresolved/i.test(str(status));
+export const isUnresolved = (status: unknown): boolean => {
+  const s = str(status).trim();
+  if (/^(unresolved|not met)$/i.test(s)) return true;
+  return /\bopen\b/i.test(s) && !/\bresolved\b/i.test(s);
+};
 
 /** Newest cycle first, departments alphabetically, comments by reference number. */
 export function groupReviews(comments: Row[], responses: Row[]): ReviewCycleGroup[] {

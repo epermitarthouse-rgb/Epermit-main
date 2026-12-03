@@ -69,6 +69,9 @@ describe("permit section views", () => {
     assert.match(html, /snap-status-0000-0000/);
     assert.match(html, /1,234 bytes/);
     assert.match(html, /abcdef0123456789/);
+    const arlington = render(createElement(SectionProvenance, { section: "status", state: ok("status"), snapshots: [], adapterKey: "arlington-accela" }));
+    assert.match(arlington, /Accela record header/);
+    assert.doesNotMatch(arlington, /GetWorkflowInstanceStatusData/);
   });
 
   it("an absent section says so and shows no data (TL2600008 case)", () => {
@@ -138,8 +141,10 @@ describe("permit section views", () => {
   });
 
   it("tasks and workflows render rows and the review steps, without portal ids", () => {
-    const tasks = render(createElement(TasksSectionView, { tasks: [{ id: "t", name: "Resubmit plans", group_name: "Applicant", accepted: false, portal_task_id: "777" }], state: ok("tasks") }));
-    assert.match(tasks, /Resubmit plans/);
+    const tasks = render(createElement(TasksSectionView, { tasks: [{ id: "t", name: "C. Final", group_name: "Inspection", status: "Approved", started_at: "2026-11-04T00:00:00+00:00", portal_task_id: "777" }], state: ok("tasks") }));
+    assert.match(tasks, /C\. Final/);
+    assert.match(tasks, /Nov 4, 2026/);
+    assert.doesNotMatch(tasks, /8:00 AM/);
     assert.doesNotMatch(tasks, />777</);
     const wf = render(createElement(WorkflowsSectionView, {
       workflows: [{ id: "w", name: "Plan Review", state: "Active", current_activity: "Review", portal_workflow_id: "555" }],
