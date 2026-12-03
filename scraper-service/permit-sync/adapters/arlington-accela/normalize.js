@@ -168,8 +168,38 @@ function projectInfoFields(rows) {
   )).filter((row) => row.value);
 }
 
+function cycleNumber(row) {
+  const n = Number(row && row.cycle);
+  return row && row.cycle !== null && row.cycle !== undefined && row.cycle !== "" && Number.isFinite(n) ? n : -1;
+}
+
+/**
+ * One row per comment number: the table stores a comment once per permit, and the ePlan markup or
+ * the comments API can list the same number twice (a nested row, a later cycle). The latest cycle
+ * wins; empty fields are filled from the other rows, and distinct body text is kept.
+ */
+function mergeReviewRows(rows) {
+  const byId = new Map();
+  for (const row of rows || []) {
+    if (!row || row.id === null || row.id === undefined || String(row.id) === "") continue;
+    const id = String(row.id);
+    const prev = byId.get(id);
+    if (!prev) { byId.set(id, { ...row, id }); continue; }
+    const [primary, other] = cycleNumber(row) > cycleNumber(prev) ? [{ ...row, id }, prev] : [prev, row];
+    const merged = { ...primary };
+    for (const [k, v] of Object.entries(other)) {
+      if ((merged[k] === null || merged[k] === undefined || merged[k] === "") && v !== null && v !== undefined && v !== "") merged[k] = v;
+    }
+    const a = str(primary.body);
+    const b = str(other.body);
+    if (a && b && !a.includes(b)) merged.body = b.includes(a) ? b : `${a}\n${b}`;
+    byId.set(id, merged);
+  }
+  return [...byId.values()];
+}
+
 function reviewItems(rows) {
-  return (rows || []).map((row) => keyedItem(row.id, {
+  return mergeReviewRows(rows).map((row) => keyedItem(row.id, {
     ref_number: null,
     department: str(row.department) || "Review Comments",
     reviewer_name: null,

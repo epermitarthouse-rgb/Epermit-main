@@ -242,6 +242,33 @@ test("processing status maps placeholder due dates to empty and keeps the stage"
   assert.deepEqual(comments.map((row) => row.id), ["CB-1", "CB-10"]);
 });
 
+test("a review comment number listed twice becomes one keyed row, so the batch is not rejected", () => {
+  const rows = parse.parseReviewComments(
+    "<table><tr><td>CTBO-39084 Cycle 1 Provide the egress plan Open</td></tr>"
+    + "<tr><td>CTBO-39084 Cycle 2 Provide the egress plan Resolved</td></tr>"
+    + "<tr><td>CTBO-39085 Cycle 1 Label the stair Open</td></tr>"
+    + "<tr><td>RW-3329 Right of way permit required Open</td></tr>"
+    + "<tr><td>RW-3329 Right of way permit required Open</td></tr></table>",
+  );
+  assert.equal(rows.length, 5);
+  const items = norm.reviewItems(rows);
+  assert.deepEqual(items.map((item) => item.key), ["CTBO-39084", "CTBO-39085", "RW-3329"]);
+  const first = items[0].fields;
+  assert.equal(first.status, "Resolved");
+  assert.equal(first.cycle, 2);
+  assert.match(first.body, /Cycle 2/);
+  assert.match(first.body, /Cycle 1/);
+  assert.equal(items[2].fields.body, "RW-3329 Right of way permit required Open");
+  const merged = norm.reviewItems([
+    { id: "RW-1", status: null, body: "RW-1 Provide survey", department: null },
+    { id: "RW-1", status: "Open", body: "RW-1 Provide survey and plat", department: "Zoning" },
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].fields.status, "Open");
+  assert.equal(merged[0].fields.department, "Zoning");
+  assert.equal(merged[0].fields.body, "RW-1 Provide survey and plat");
+});
+
 test("an attachment list is ready only when the iframe is visible and a filename link is visible", () => {
   const href = "https://aca-prod.accela.com/ARLINGTONCO/FileUpload/AttachmentsList.aspx?Module=Building&capID1=22BG2&capID2=00000&capID3=01J2C";
   const hiddenMarkup = attachmentListState({
