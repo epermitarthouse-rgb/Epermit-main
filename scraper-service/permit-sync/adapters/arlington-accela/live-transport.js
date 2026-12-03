@@ -15,7 +15,7 @@ const { parsePortalRecordId } = require("./normalize");
 const { decideRequest } = require("./guard");
 const { downloadEplanDocument } = require("./download");
 const { streamHttpToFile } = require("./stream");
-const { classifyPortalBody, isLoginPage, attachmentPostUrl, attachmentListState, attachmentFrameAccepted } = require("./content");
+const { classifyPortalBody, isLoginPage, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, browserActionable } = require("./content");
 const fs = require("node:fs");
 const { AuthError, PortalChangedError, RateLimitedError, SafetyViolationError, SessionEndedError } = require("../../core/errors");
 const { challengeText, createAdaptivePace, limitFromStatus } = require("./pace");
@@ -1134,31 +1134,39 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     };
   }
 
+  async function nodeIsActionable(handle, minWidth = 1, minHeight = 1) {
+    const el = handle && typeof handle.asElement === "function" ? handle.asElement() : null;
+    if (!el) return false;
+    return el.evaluate(browserActionable, { minWidth, minHeight }).catch(() => false);
+  }
+
   async function readAttachmentList(candidate) {
     const element = await candidate.frameElement().catch(() => null);
     if (!element) return { frameVisible: false, list: { ready: false, reason: "form", links: [] } };
-    const box = await element.boundingBox().catch(() => null);
+    await element.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+    const frameVisible = await nodeIsActionable(element, 40, 40);
     await element.dispose().catch(() => {});
-    const frameVisible = Boolean(box && box.width >= 40 && box.height >= 40);
+    const handles = await candidate.$$("a").catch(() => []);
+    const links = [];
+    for (const handle of handles) {
+      const href = await handle.getAttribute("href").catch(() => "");
+      if (!/lnkFileName/i.test(href || "")) {
+        await handle.dispose().catch(() => {});
+        continue;
+      }
+      links.push({ href, visible: await nodeIsActionable(handle, 1, 1) });
+      await handle.dispose().catch(() => {});
+    }
     const snap = await candidate.evaluate(() => {
       const form = document.querySelector("form");
-      const links = [...document.querySelectorAll("a")].map((anchor) => {
-        const style = window.getComputedStyle(anchor);
-        const rect = anchor.getBoundingClientRect();
-        const hidden = style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0;
-        return {
-          href: anchor.getAttribute("href") || "",
-          visible: !hidden && anchor.offsetParent !== null && rect.width > 0 && rect.height > 0,
-        };
-      }).filter((link) => /lnkFileName/i.test(link.href));
       const text = document.body ? document.body.innerText || "" : "";
       return {
         href: location.href,
         action: form ? (form.getAttribute("action") || "") : null,
-        links,
         emptyText: /No records found/i.test(text) ? "No records found" : "",
       };
     }).catch(() => null);
+    if (snap) snap.links = links;
     if (!snap) return { frameVisible, list: { ready: false, reason: "form", links: [] } };
     return { frameVisible, list: attachmentListState(snap) };
   }
@@ -1188,10 +1196,9 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       };
       return [...document.querySelectorAll("a")].find((anchor) => matches(anchor)) || null;
     }).catch(() => null);
-    const link = handle && handle.asElement();
-    const box = link ? await link.boundingBox().catch(() => null) : null;
+    const visible = await nodeIsActionable(handle, 1, 1);
     if (handle) await handle.dispose().catch(() => {});
-    return Boolean(box && box.width > 0 && box.height > 0);
+    return visible;
   }
 
   async function openAttachmentFrame() {
@@ -1227,55 +1234,61 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
   }
 
   async function findAttachmentLink(frame, eventTarget, fileName) {
+    const wanted = String(fileName || "").replace(/\s+/g, " ").trim();
     for (let pageNo = 1; pageNo <= 12; pageNo += 1) {
-      const handle = await frame.evaluateHandle(({ eventTarget: target, fileName: name }) => {
-        const links = [...document.querySelectorAll("a")].filter((anchor) => {
-          const href = anchor.getAttribute("href") || "";
-          const box = anchor.getBoundingClientRect();
-          return /lnkFileName/i.test(href) && !/downloadselected|queryproject|logout|signout/i.test(href)
-            && anchor.offsetParent !== null && box.width > 0 && box.height > 0;
-        });
-        const exact = links.find((anchor) => (anchor.getAttribute("href") || "").includes(target));
-        if (exact) return exact;
-        const wanted = String(name || "").replace(/\s+/g, " ").trim();
-        if (!wanted) return null;
-        return links.find((anchor) => {
-          const row = anchor.closest("tr");
-          const text = ((row && row.innerText) || anchor.textContent || "").replace(/\s+/g, " ");
-          return text.includes(wanted);
-        }) || null;
-      }, { eventTarget, fileName }).catch(() => null);
-      const found = handle && handle.asElement();
-      if (found) {
-        await found.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-        const box = await found.boundingBox().catch(() => null);
-        if (box && box.width > 0 && box.height > 0) return handle;
+      const handles = await frame.$$("a").catch(() => []);
+      let exact = null;
+      let named = null;
+      for (const handle of handles) {
+        if (exact) {
+          await handle.dispose().catch(() => {});
+          continue;
+        }
+        const href = String(await handle.getAttribute("href").catch(() => "") || "");
+        const fileLink = /lnkFileName/i.test(href) && !/downloadselected|queryproject|logout|signout/i.test(href);
+        if (!fileLink || !(await nodeIsActionable(handle, 1, 1))) {
+          await handle.dispose().catch(() => {});
+          continue;
+        }
+        if (href.includes(eventTarget)) {
+          exact = handle;
+          continue;
+        }
+        if (!named && wanted) {
+          const text = await handle.evaluate((anchor) => {
+            const row = anchor.closest("tr");
+            return ((row && row.innerText) || anchor.textContent || "").replace(/\s+/g, " ");
+          }).catch(() => "");
+          if (text.includes(wanted)) named = handle;
+          else await handle.dispose().catch(() => {});
+        } else {
+          await handle.dispose().catch(() => {});
+        }
       }
-      if (handle) await handle.dispose().catch(() => {});
-      const next = await frame.evaluateHandle((wantedPage) => {
-        return [...document.querySelectorAll("a")].find((anchor) => {
-          const href = anchor.getAttribute("href") || "";
-          const rect = anchor.getBoundingClientRect();
-          return (anchor.textContent || "").trim() === String(wantedPage)
-            && /gdvAttachmentList/i.test(href)
-            && !/lnkFileName/i.test(href)
-            && anchor.offsetParent !== null
-            && rect.width > 0
-            && rect.height > 0;
-        }) || null;
-      }, pageNo + 1).catch(() => null);
-      const nextLink = next && next.asElement();
-      if (!nextLink) {
-        if (next) await next.dispose().catch(() => {});
-        return null;
+      if (exact) {
+        if (named) await named.dispose().catch(() => {});
+        return exact;
       }
-      const nextBox = await nextLink.boundingBox().catch(() => null);
-      if (!nextBox || nextBox.width < 1 || nextBox.height < 1) {
-        await next.dispose().catch(() => {});
-        return null;
+      if (named) return named;
+      const pages = await frame.$$("a").catch(() => []);
+      let nextLink = null;
+      for (const handle of pages) {
+        if (nextLink) {
+          await handle.dispose().catch(() => {});
+          continue;
+        }
+        const href = String(await handle.getAttribute("href").catch(() => "") || "");
+        const text = String(await handle.innerText().catch(() => "")).trim();
+        const pageLink = text === String(pageNo + 1) && /gdvAttachmentList/i.test(href) && !/lnkFileName/i.test(href);
+        if (!pageLink || !(await nodeIsActionable(handle, 1, 1))) {
+          await handle.dispose().catch(() => {});
+          continue;
+        }
+        nextLink = handle;
       }
+      if (!nextLink) return null;
       await nextLink.click({ timeout: 8000, noWaitAfter: true }).catch(() => null);
-      await next.dispose().catch(() => {});
+      await nextLink.dispose().catch(() => {});
       const pageDeadline = Date.now() + 10000;
       let pageReady = false;
       while (Date.now() < pageDeadline && !pageReady) {
@@ -1293,47 +1306,71 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     try {
       const id = String((doc && doc.portal_file_id) || "");
       if (id.startsWith("eplan:")) {
-        const frame = eplanFrame();
-        if (!frame) throw new SessionEndedError("ePlan frame is not open");
-        const token = await frame.locator("input[name='__RequestVerificationToken']").first().inputValue().catch(() => "");
-        const client = {
-          postForm: async (pathname, fields) => {
-            await pace.wait();
-            const res = await page.request.post(new URL(pathname, frame.url()).toString(), { form: fields });
-            const hit = limitFromStatus({
-              status: res.status(),
-              resourceType: "document",
-              retryAfter: res.headers()["retry-after"],
-              url: res.url(),
+        let lastError = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (attempt === 1 && focused) {
+            await paced(() => page.goto(capUrl(focused), { waitUntil: "domcontentloaded", timeout: 45000 }));
+          }
+          let frame = eplanFrame();
+          if (!frame) {
+            const opened = await openEplan();
+            frame = (opened && opened.frame) || eplanFrame();
+          }
+          if (!frame) {
+            await assertSession();
+            lastError = new PortalChangedError("ePlan frame is not open");
+            continue;
+          }
+          const token = await frame.locator("input[name='__RequestVerificationToken']").first().inputValue().catch(() => "");
+          const client = {
+            postForm: async (pathname, fields) => {
+              await pace.wait();
+              const res = await page.request.post(new URL(pathname, frame.url()).toString(), { form: fields });
+              const hit = limitFromStatus({
+                status: res.status(),
+                resourceType: "document",
+                retryAfter: res.headers()["retry-after"],
+                url: res.url(),
+              });
+              if (hit) {
+                pace.hold(hit);
+                throw hit;
+              }
+              const text = await res.text();
+              if (challengeText(text)) throw holdLimit(1800);
+              let json = null;
+              try { json = JSON.parse(text); } catch (_) { json = null; }
+              return { status: res.status(), json };
+            },
+            get: async (pathname, getOpts) => {
+              await pace.wait();
+              const streamed = await streamHttpToFile({
+                url: new URL(pathname, frame.url()).toString(),
+                headers: { cookie: await cookieHeader(frame.url()), accept: "*/*" },
+                dest: getOpts && getOpts.dest,
+                signal: opts.signal,
+              });
+              if (challengeText(streamed.header)) throw holdLimit(1800);
+              return streamed;
+            },
+          };
+          try {
+            return await downloadEplanDocument(client, {
+              plandocid: id.slice("eplan:".length),
+              token,
+              dest: opts.dest,
+              pause: () => pace.wait(),
             });
-            if (hit) {
-              pace.hold(hit);
-              throw hit;
-            }
-            const text = await res.text();
-            if (challengeText(text)) throw holdLimit(1800);
-            let json = null;
-            try { json = JSON.parse(text); } catch (_) { json = null; }
-            return { status: res.status(), json };
-          },
-          get: async (pathname, getOpts) => {
-            await pace.wait();
-            const streamed = await streamHttpToFile({
-              url: new URL(pathname, frame.url()).toString(),
-              headers: { cookie: await cookieHeader(frame.url()), accept: "*/*" },
-              dest: getOpts && getOpts.dest,
-              signal: opts.signal,
-            });
-            if (challengeText(streamed.header)) throw holdLimit(1800);
-            return streamed;
-          },
-        };
-        return downloadEplanDocument(client, {
-          plandocid: id.slice("eplan:".length),
-          token,
-          dest: opts.dest,
-          pause: () => pace.wait(),
-        });
+          } catch (err) {
+            if (err && (err.code === "session_ended" || err.code === "safety_violation" || err.code === "rate_limited")) throw err;
+            const msg = String(err && err.message);
+            const interrupted = /Timeout \d+ms exceeded/i.test(msg) || (err && (err.code === "portal_changed" || err.code === "transient"));
+            lastError = err;
+            if (attempt === 0 && interrupted) continue;
+            throw err;
+          }
+        }
+        throw lastError || new PortalChangedError("ePlan frame is not open");
       }
       if (id.startsWith("accela:")) {
         const eventTarget = decodeURIComponent(id.slice("accela:".length));
@@ -1363,49 +1400,61 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             openError = "attachment form was not found";
             continue;
           }
-          await link.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-          const box = await link.boundingBox().catch(() => null);
-          if (!box || box.width < 1 || box.height < 1) {
+          if (!(await nodeIsActionable(linkHandle, 1, 1))) {
             link = null;
             openError = "attachment file link was not visible";
+            continue;
           }
-        }
-        if (!link) {
-          if (linkHandle) await linkHandle.dispose().catch(() => {});
-          throw new PortalChangedError(openError);
-        }
-        let responseType = "";
-        const onResponse = (res) => {
+          let responseType = "";
+          const onResponse = (res) => {
+            try {
+              if (res.request().method() !== "POST" || !/\/FileUpload\/AttachmentsList\.aspx/i.test(res.url())) return;
+              const type = res.headers()["content-type"] || "";
+              if (type) responseType = type.split(";")[0].trim();
+            } catch (_) { /* the download event still carries the bytes */ }
+          };
+          page.on("response", onResponse);
+          const downloadPromise = page.waitForEvent("download", { timeout: 45000 });
+          downloadPromise.catch(() => {});
           try {
-            if (res.request().method() !== "POST" || !/\/FileUpload\/AttachmentsList\.aspx/i.test(res.url())) return;
-            const type = res.headers()["content-type"] || "";
-            if (type) responseType = type.split(";")[0].trim();
-          } catch (_) { /* the download event still carries the bytes */ }
-        };
-        page.on("response", onResponse);
-        const downloadPromise = page.waitForEvent("download", { timeout: 45000 });
-        downloadPromise.catch(() => {});
-        try {
-          await paced(() => link.click({ timeout: 8000, noWaitAfter: true })).catch((err) => {
-            if (!/download is starting|net::ERR_ABORTED/i.test(String(err && err.message))) throw err;
-          });
-          const download = await downloadPromise;
-          await download.saveAs(opts.dest);
-        } finally {
-          page.off("response", onResponse);
-          await linkHandle.dispose().catch(() => {});
+            await paced(() => link.click({ timeout: 8000, noWaitAfter: true })).catch((err) => {
+              const msg = String(err && err.message);
+              if (/download is starting|net::ERR_ABORTED/i.test(msg)) return;
+              if (/element is not visible|Timeout 8000ms exceeded/i.test(msg)) {
+                const hidden = new Error("attachment file link was not visible");
+                hidden.code = "portal_changed";
+                throw hidden;
+              }
+              throw err;
+            });
+            const download = await downloadPromise;
+            await download.saveAs(opts.dest);
+          } catch (err) {
+            if (err && err.code === "portal_changed" && /not visible/i.test(String(err.message)) && attempt === 0) {
+              link = null;
+              openError = "attachment file link was not visible";
+              continue;
+            }
+            throw err;
+          } finally {
+            page.off("response", onResponse);
+            await linkHandle.dispose().catch(() => {});
+            linkHandle = null;
+          }
+          const header = Buffer.alloc(512);
+          const fd = fs.openSync(opts.dest, "r");
+          const read = fs.readSync(fd, header, 0, 512, 0);
+          fs.closeSync(fd);
+          const size = fs.statSync(opts.dest).size;
+          const bytes = header.subarray(0, read);
+          if (challengeText(bytes)) throw holdLimit(1800);
+          if (isLoginPage(bytes)) throw new SessionEndedError("Accela session ended");
+          const checked = classifyPortalBody({ header: bytes, size, contentType: responseType || "application/octet-stream" });
+          if (!checked.ok) throw new PortalChangedError(`accela_attachment_${checked.error}`);
+          return { path: opts.dest, header: bytes, size, contentType: checked.contentType, endpoint: "accela_attachment" };
         }
-        const header = Buffer.alloc(512);
-        const fd = fs.openSync(opts.dest, "r");
-        const read = fs.readSync(fd, header, 0, 512, 0);
-        fs.closeSync(fd);
-        const size = fs.statSync(opts.dest).size;
-        const bytes = header.subarray(0, read);
-        if (challengeText(bytes)) throw holdLimit(1800);
-        if (isLoginPage(bytes)) throw new SessionEndedError("Accela session ended");
-        const checked = classifyPortalBody({ header: bytes, size, contentType: responseType || "application/octet-stream" });
-        if (!checked.ok) throw new PortalChangedError(`accela_attachment_${checked.error}`);
-        return { path: opts.dest, header: bytes, size, contentType: checked.contentType, endpoint: "accela_attachment" };
+        if (linkHandle) await linkHandle.dispose().catch(() => {});
+        throw new PortalChangedError(openError);
       }
       throw new PortalChangedError("file is not an ePlan or Accela document");
     } finally {

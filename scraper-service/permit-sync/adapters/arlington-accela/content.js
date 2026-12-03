@@ -103,6 +103,42 @@ function attachmentLinkVisible(link) {
   return /lnkFileName/i.test(href) && !/downloadselected|queryproject|logout|signout/i.test(href);
 }
 
+/** A computed style that Playwright will not click. A bounding box is not enough. */
+function styleHides(style) {
+  if (!style) return true;
+  if (style.display === "none" || style.visibility === "hidden") return true;
+  const opacity = Number(style.opacity);
+  return Number.isFinite(opacity) && opacity === 0;
+}
+
+/**
+ * The element and every ancestor must be shown, and the box must sit in the frame viewport.
+ * Playwright's element.click waits for this and times out when only the layout box is present.
+ */
+function linkIsActionable({ chain, rect, viewport, minWidth = 1, minHeight = 1 } = {}) {
+  const styles = Array.isArray(chain) ? chain : [];
+  if (!styles.length || styles.some(styleHides)) return false;
+  if (!rect || rect.width < minWidth || rect.height < minHeight) return false;
+  if (!viewport) return true;
+  return rect.bottom > 0 && rect.right > 0 && rect.top < viewport.height && rect.left < viewport.width;
+}
+
+/** Runs inside the browser. Scrolls the node into its frame, then applies the same visibility rule. */
+function browserActionable(node, mins) {
+  if (!node || !node.ownerDocument || !node.ownerDocument.defaultView) return false;
+  const view = node.ownerDocument.defaultView;
+  const minWidth = Number(mins && mins.minWidth) || 1;
+  const minHeight = Number(mins && mins.minHeight) || 1;
+  try { node.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) { /* a hidden node cannot scroll */ }
+  for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
+    const style = view.getComputedStyle(current);
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+  }
+  const rect = node.getBoundingClientRect();
+  if (rect.width < minWidth || rect.height < minHeight) return false;
+  return rect.bottom > 0 && rect.right > 0 && rect.top < (view.innerHeight || 0) && rect.left < (view.innerWidth || 0);
+}
+
 /**
  * Ready means the iframe is the AttachmentsList form and a filename link is visible,
  * or the portal text says the list is empty. The string lnkFileName in hidden markup is not a list.
@@ -143,5 +179,5 @@ function attachmentFileUrl(html, pageUrl) {
 
 module.exports = {
   classifyPortalBody, isLoginPage, magic, attachmentFileUrl, attachmentPostUrl,
-  attachmentListState, attachmentFrameAccepted,
+  attachmentListState, attachmentFrameAccepted, styleHides, linkIsActionable, browserActionable,
 };

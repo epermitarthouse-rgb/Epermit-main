@@ -12,7 +12,7 @@ const parse = require("../permit-sync/adapters/arlington-accela/parse");
 const norm = require("../permit-sync/adapters/arlington-accela/normalize");
 const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-accela/adapter");
 const { createArlingtonFileCapture } = require("../permit-sync/adapters/arlington-accela/capture");
-const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl, attachmentListState, attachmentFrameAccepted } = require("../permit-sync/adapters/arlington-accela/content");
+const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, linkIsActionable, browserActionable } = require("../permit-sync/adapters/arlington-accela/content");
 const { buildBatch } = require("../permit-sync/core/ingest");
 const { keyedItem } = require("../permit-sync/core/canonical");
 const { jobScope } = require("../permit-sync/core/worker");
@@ -267,6 +267,22 @@ test("an attachment list is ready only when the iframe is visible and a filename
   assert.equal(empty.ready, true);
   assert.equal(empty.empty, true);
   assert.equal(attachmentFrameAccepted({ frameVisible: true, list: empty }), true);
+  const rect = { width: 80, height: 16, top: 20, left: 10, bottom: 36, right: 90 };
+  const viewport = { width: 800, height: 600 };
+  const shown = { display: "block", visibility: "visible", opacity: "1" };
+  assert.equal(linkIsActionable({ chain: [shown, shown], rect, viewport }), true);
+  assert.equal(linkIsActionable({ chain: [shown, { display: "block", visibility: "hidden", opacity: "1" }], rect, viewport }), false);
+  assert.equal(linkIsActionable({ chain: [shown, { display: "none", visibility: "visible", opacity: "1" }], rect, viewport }), false);
+  assert.equal(linkIsActionable({ chain: [shown, { display: "block", visibility: "visible", opacity: "0" }], rect, viewport }), false);
+  assert.equal(linkIsActionable({ chain: [shown], rect: { width: 80, height: 16, top: 700, left: 10, bottom: 716, right: 90 }, viewport }), false);
+  assert.equal(linkIsActionable({ chain: [shown], rect: { width: 10, height: 10, top: 0, left: 0, bottom: 10, right: 10 }, viewport, minWidth: 40, minHeight: 40 }), false);
+  assert.match(browserActionable.toString(), /scrollIntoView/);
+  assert.match(browserActionable.toString(), /visibility === "hidden"/);
+  assert.equal(browserActionable.toString().includes("__doPostBack"), false);
+  const transport = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  assert.equal(transport.includes('SessionEndedError("ePlan frame is not open")'), false);
+  assert.equal(transport.includes('new PortalChangedError("ePlan frame is not open")'), true);
+  assert.match(transport, /link\.click\(\{ timeout: 8000, noWaitAfter: true \}\)/);
   const loggedOut = attachmentListState({
     href,
     action: "AttachmentsList.aspx?action=logout",
