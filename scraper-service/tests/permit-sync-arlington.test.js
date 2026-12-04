@@ -1597,3 +1597,11 @@ test("a rate-limited Arlington run records its cooldown, and a new job of the ac
   assert.equal(cooldownRemaining(found, arl.t0 + 60000), 1740000);
   assert.equal(await loadLatestCooldown({ from: () => { throw new Error("down"); } }, "c1"), null);
 });
+
+test("processing status checks the stage link it clicked, not the next link still named Expand", () => {
+  const transport = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  const body = transport.slice(transport.indexOf("async function expandWorkflow()"), transport.indexOf("async function cookieHeader("));
+  assert.match(body, /const link = await target\.elementHandle\(\)/);
+  assert.equal(/target\.(click|evaluate)\(/.test(body.slice(body.indexOf("const link ="))), false);
+  assert.match(body, /opened = await link\.evaluate\(stageIsOpen\)\.catch\(\(\) => false\)/);
+});

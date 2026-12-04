@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/useAuth";
 import { useRequireAdmin } from "@/hooks/useRequireAdmin";
 import { useToast } from "@/hooks/use-toast";
+import { ARLINGTON_ADAPTER_KEY, arlingtonRefreshProgress } from "@/lib/arlingtonRefreshStatus";
 import {
   createPermitObjectSignedUrl,
   currentRows,
@@ -160,7 +161,7 @@ export default function PermitDetailPage() {
       <LocalInspectionBanner />
       {hasSources ? (
         <PermitSyncPanel
-          progress={permitProgress}
+          progress={str(d.permit.adapter_key) === ARLINGTON_ADAPTER_KEY ? arlingtonRefreshProgress(permitProgress, d.sections) : permitProgress}
           action={canRefresh ? <RefreshPermitButton permitId={permitId} progress={permitProgress} size="default" /> : null}
         />
       ) : null}

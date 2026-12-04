@@ -514,6 +514,9 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         }
       }
       if (!target) return !skipped;
+      // An open stage's link reads "Collapse", so a locator by the name "Expand" would then point at the next stage.
+      const link = await target.elementHandle().catch(() => null);
+      if (!link) return false;
       const stageIsOpen = (el) => {
         const countStages = (text) => {
           const withoutFinal = text.replace(/Final Review/g, " ");
@@ -538,24 +541,26 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         if (!block) return false;
         return /\bCollapse\b|Due on|Marked as/.test((block.innerText || "").replace(/\s+/g, " "));
       };
-      const alreadyOpen = await target.evaluate(stageIsOpen).catch(() => false);
+      const alreadyOpen = await link.evaluate(stageIsOpen).catch(() => false);
       if (alreadyOpen) {
-        await target.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
+        await link.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
+        await link.dispose().catch(() => {});
         continue;
       }
-      await paced(() => target.click({ timeout: 5000 })).catch(async () => {
-        await target.evaluate((el) => el.click()).catch(() => null);
+      await paced(() => link.click({ timeout: 5000 })).catch(async () => {
+        await link.evaluate((el) => el.click()).catch(() => null);
       });
       let opened = false;
       for (let wait = 0; wait < 12 && !opened; wait += 1) {
-        if (wait === 2) await target.evaluate((el) => el.click()).catch(() => null);
+        if (wait === 2) await link.evaluate((el) => el.click()).catch(() => null);
         await page.waitForTimeout(400);
-        opened = await target.evaluate(stageIsOpen).catch(() => true);
+        opened = await link.evaluate(stageIsOpen).catch(() => false);
       }
       if (!opened) {
         skipped = true;
-        await target.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
+        await link.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
       }
+      await link.dispose().catch(() => {});
     }
     return false;
   }
