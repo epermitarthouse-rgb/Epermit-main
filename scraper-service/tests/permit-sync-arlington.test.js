@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 
 const { accelaDate, eplanGridDate } = require("../permit-sync/adapters/arlington-accela/dates");
 const { decideRequest } = require("../permit-sync/adapters/arlington-accela/guard");
-const { downloadEplanDocument, postPrepare, retryEplanDownload, PREPARE_TIMEOUT_MS } = require("../permit-sync/adapters/arlington-accela/download");
+const { downloadEplanDocument, postPrepare, retryEplanDownload, sectionUnavailableError, SECTION_UNAVAILABLE_STATES, PREPARE_TIMEOUT_MS } = require("../permit-sync/adapters/arlington-accela/download");
 const parse = require("../permit-sync/adapters/arlington-accela/parse");
 const norm = require("../permit-sync/adapters/arlington-accela/normalize");
 const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-accela/adapter");
@@ -427,6 +427,11 @@ test("discovery walks every page, and a failed section does not clear the sectio
   assert.deepEqual(failed.batch.sections.files.tables, {});
 });
 
+/** The batch the worker hands to afterPermit: this sync's own file list. */
+function listingBatch(ids, status = "ok") {
+  return { sections: { files: { status, tables: { permit_documents: ids.map((key) => ({ key, hash: "h", fields: {} })) } } } };
+}
+
 test("file capture downloads one permitted document at a time and skips rows without a download", async () => {
   const order = [];
   let active = 0;
@@ -454,7 +459,7 @@ test("file capture downloads one permitted document at a time and skips rows wit
   };
   const storage = { async put(path, body, contentType) { return { path, sha256: body.sha256, size: body.size, contentType }; } };
   const capture = createArlingtonFileCapture({ transport, repo, storage, env: { PERMIT_SYNC_DEEP_MAX_FILES: "10", PERMIT_SYNC_DEEP_MAX_BYTES: "50000000" } });
-  const metrics = await capture({ result: { permit_id: "permit-1" }, job: { id: "job-1", options: {} }, record: {} });
+  const metrics = await capture({ result: { permit_id: "permit-1" }, batch: listingBatch(["eplan:2831043", "eplan-listed:report", "eplan:bad"]), job: { id: "job-1", options: {} }, record: {} });
   assert.deepEqual(order, ["eplan:2831043", "eplan:bad"]);
   assert.equal(metrics.files_downloaded, 1);
   assert.equal(metrics.files_failed, 1);
@@ -507,6 +512,7 @@ test("Arlington capture has no file or byte cap, resumes after a stop, and does 
   const stored = new Set();
   const calls = [];
   let stop = true;
+  const batch = listingBatch(many.map((d) => d.portal_file_id));
   const transport = {
     async focusRecord() {},
     async downloadDocument(doc) {
@@ -530,13 +536,13 @@ test("Arlington capture has no file or byte cap, resumes after a stop, and does 
     transport, repo, storage,
     env: { PERMIT_SYNC_DEEP_MAX_FILES: "10", PERMIT_SYNC_DEEP_MAX_BYTES: String(50 * 1024 * 1024), PERMIT_SYNC_DEEP_MAX_FILE_BYTES: String(200 * 1024 * 1024) },
   });
-  await assert.rejects(capture({ result: { permit_id: "p" }, job: { id: "j", options: { max_files: 10, max_bytes: 50 * 1024 * 1024 } }, record: {} }), ShutdownError);
+  await assert.rejects(capture({ result: { permit_id: "p" }, batch, job: { id: "j", options: { max_files: 10, max_bytes: 50 * 1024 * 1024 } }, record: {} }), ShutdownError);
   assert.equal(stored.size, 1);
   assert.equal(calls.length, 2);
 
   stop = false;
   calls.length = 0;
-  const resumed = await capture({ result: { permit_id: "p" }, job: { id: "j", options: {} }, record: {}, heartbeat: async () => true });
+  const resumed = await capture({ result: { permit_id: "p" }, batch, job: { id: "j", options: {} }, record: {}, heartbeat: async () => true });
   assert.equal(resumed.files_deferred, 0);
   assert.equal(resumed.files_downloaded, 10);
   assert.equal(calls.length, 10);
@@ -545,13 +551,13 @@ test("Arlington capture has no file or byte cap, resumes after a stop, and does 
   assert.equal(png, "eplan:2800001");
 
   calls.length = 0;
-  const again = await capture({ result: { permit_id: "p" }, job: { id: "j2", options: {} }, record: {} });
+  const again = await capture({ result: { permit_id: "p" }, batch, job: { id: "j2", options: {} }, record: {} });
   assert.equal(again.files_downloaded, 0);
   assert.equal(again.files_deferred, 0);
   assert.deepEqual(calls, []);
 
   await assert.rejects(
-    capture({ result: { permit_id: "p" }, job: { id: "j3" }, record: {}, heartbeat: async () => false }),
+    capture({ result: { permit_id: "p" }, batch, job: { id: "j3" }, record: {}, heartbeat: async () => false }),
     LeaseLostError,
   );
 });
@@ -571,8 +577,122 @@ test("a login page during a download restores the session instead of storing the
     async recordDocument(row) { recorded.push(row); return row.status; },
   };
   const capture = createArlingtonFileCapture({ transport, repo, storage: { async put() { throw new Error("html must not be stored"); } } });
-  await assert.rejects(capture({ result: { permit_id: "p" }, job: { id: "j" }, record: {} }), (err) => err && err.code === "session_ended");
+  await assert.rejects(capture({ result: { permit_id: "p" }, batch: listingBatch(["accela:x"]), job: { id: "j" }, record: {} }), (err) => err && err.code === "session_ended");
   assert.equal(recorded.length, 0);
+});
+
+function captureHarness(rows, { downloadDocument } = {}) {
+  const calls = [];
+  const recorded = [];
+  const transport = {
+    async focusRecord() {},
+    async downloadDocument(doc, opts) {
+      calls.push(doc.portal_file_id);
+      if (downloadDocument) return downloadDocument(doc, opts);
+      return { buf: PDF, contentType: "application/pdf", endpoint: "eplan_document_stream" };
+    },
+  };
+  const repo = {
+    async documents() { return rows.map((r) => ({ ...r })); },
+    async recordDocument(row) { recorded.push(row); return row.status === "stored" ? "stored" : row.status; },
+  };
+  const storage = { async put(p, body, contentType) { return { path: p, sha256: body.sha256, size: body.size, contentType }; } };
+  const capture = createArlingtonFileCapture({ transport, repo, storage, env: {} });
+  return { capture, calls, recorded };
+}
+
+const HISTORICAL = [
+  { id: "h1", portal_file_id: "eplan:1366240", file_name: "CS1.0-COVER SHEET", download_permitted: true, download_status: "failed", capture_attempts: 2, capture_next_attempt_at: "2020-01-01T00:00:00Z" },
+  { id: "h2", portal_file_id: "eplan:1256197", file_name: "CTBO-39084 ADA FORM", download_permitted: true, download_status: "not_requested" },
+  { id: "h3", portal_file_id: "accela:ctl00$lnkFileName", file_name: "kept.pdf", download_permitted: true, download_status: "not_requested" },
+];
+
+test("files that the portal does not list in this sync are not downloaded and their rows are left alone", async () => {
+  // Plan Review is not offered: the sync lists only the Accela attachment, so the stored ePlan references are history.
+  const lists = [
+    listingBatch(["accela:ctl00$lnkFileName"], "partial"),
+    listingBatch([], "failed"),
+    undefined,
+  ];
+  for (const batch of lists) {
+    const { capture, calls, recorded } = captureHarness(HISTORICAL);
+    const metrics = await capture({ result: { permit_id: "p" }, batch, job: { id: "j" }, record: {} });
+    const onlyAccela = batch && batch.sections.files.status === "partial";
+    assert.deepEqual(calls, onlyAccela ? ["accela:ctl00$lnkFileName"] : []);
+    assert.equal(metrics.files_not_listed, onlyAccela ? 2 : 3);
+    assert.equal(recorded.filter((r) => r.documentId === "h1" || r.documentId === "h2").length, 0, "no failed attempt, no stored write");
+    assert.equal(metrics.files_failed, 0);
+  }
+});
+
+test("an unavailable ePlan section records nothing against the file and skips that record's other ePlan files", async () => {
+  const rows = [
+    { id: "e1", portal_file_id: "eplan:2000001", file_name: "a.pdf", download_permitted: true, download_status: "not_requested" },
+    { id: "e2", portal_file_id: "eplan:2000002", file_name: "b.pdf", download_permitted: true, download_status: "not_requested" },
+    { id: "a1", portal_file_id: "accela:ctl00$lnkFileName", file_name: "c.pdf", download_permitted: true, download_status: "not_requested" },
+  ];
+  const { capture, calls, recorded } = captureHarness(rows, {
+    downloadDocument: async (doc) => {
+      if (doc.portal_file_id.startsWith("eplan:")) throw sectionUnavailableError("missing");
+      return { buf: PDF, contentType: "application/pdf", endpoint: "accela_attachment" };
+    },
+  });
+  const metrics = await capture({ result: { permit_id: "p" }, batch: listingBatch(rows.map((r) => r.portal_file_id)), job: { id: "j" }, record: {} });
+  assert.deepEqual(calls, ["eplan:2000001", "accela:ctl00$lnkFileName"]);
+  assert.equal(metrics.files_section_unavailable, 2);
+  assert.equal(metrics.files_failed, 0);
+  assert.deepEqual(recorded.map((r) => [r.documentId, r.status]), [["a1", "stored"]]);
+  assert.equal(sectionUnavailableError("x").code, "section_unavailable");
+  for (const state of ["missing", "unavailable", "unused", "no_approved_sets"]) assert.equal(SECTION_UNAVAILABLE_STATES.has(state), true);
+  assert.equal(SECTION_UNAVAILABLE_STATES.has("gateway"), false, "a gateway timeout is transient, not an unavailable section");
+});
+
+test("a section that becomes available again is reconsidered without any manual action", async () => {
+  const classified = {
+    id: "h1", portal_file_id: "eplan:1366240", file_name: "CS1.0-COVER SHEET",
+    download_permitted: false, download_status: "not_permitted", capture_attempts: 2,
+    download_error: "portal_section_unavailable: not currently accessible through the portal",
+  };
+  // Section unavailable: not listed, not downloaded.
+  let run = captureHarness([classified]);
+  await run.capture({ result: { permit_id: "p" }, batch: listingBatch([], "partial"), job: { id: "j" }, record: {} });
+  assert.deepEqual(run.calls, []);
+  // Still classified even if a list were present: the portal flag is false, so no download is attempted.
+  run = captureHarness([classified]);
+  await run.capture({ result: { permit_id: "p" }, batch: listingBatch(["eplan:1366240"]), job: { id: "j" }, record: {} });
+  assert.deepEqual(run.calls, []);
+  // The portal lists the file again: the batch apply sets download_permitted true and moves not_permitted back to
+  // not_requested (apply_permit_sync_batch), and the same capture now downloads it.
+  run = captureHarness([{ ...classified, download_permitted: true, download_status: "not_requested" }]);
+  const metrics = await run.capture({ result: { permit_id: "p" }, batch: listingBatch(["eplan:1366240"]), job: { id: "j" }, record: {} });
+  assert.deepEqual(run.calls, ["eplan:1366240"]);
+  assert.equal(metrics.files_downloaded, 1);
+  assert.equal(run.recorded[0].status, "stored");
+});
+
+test("the three portal-inaccessible documents are classified so they are neither retried nor counted as failed", () => {
+  const rows = [
+    { portal_file_id: "eplan:2121479", file_name: "C-320 Hydrographs" },
+    { portal_file_id: "eplan:1366240", file_name: "CS1.0-COVER SHEET" },
+    { portal_file_id: "eplan:1256197", file_name: "CTBO-39084 ADA FORM" },
+  ].map((r) => ({
+    ...r, download_permitted: false, download_status: "not_permitted", capture_attempts: 3, removed_at: null,
+    download_error: "portal_section_unavailable: not currently accessible through the portal",
+  }));
+  // Arlington downloads only rows the portal flags downloadable; a false flag is never attempted and never "failed".
+  assert.equal(rows.every((r) => r.download_permitted !== true), true);
+  assert.equal(policy.openItems({ documents: rows }).files_failed_open, 0);
+  assert.equal(rows.some((r) => policy.documentState(r).startsWith("retry_")), false);
+  // The listing flag decides the lifecycle again as soon as the portal lists the file.
+  assert.equal(policy.documentState({ ...rows[0], download_permitted: true, download_status: "not_requested" }), "pending");
+});
+
+test("an ePlan download retries once only for a listed file, and an unavailable section is not a failure", () => {
+  const transport = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  assert.match(transport, /attempt === 1 && opened && SECTION_UNAVAILABLE_STATES\.has\(opened\.state\)\) throw sectionUnavailableError/);
+  assert.equal(transport.includes('new PortalChangedError("ePlan frame is not open")'), true);
+  const capture = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/capture.js"), "utf8");
+  assert.match(capture, /listed\.has\(String\(doc\.portal_file_id\)\)/);
 });
 
 test("related records keep the permit, type and date and do not treat the header as a record", () => {

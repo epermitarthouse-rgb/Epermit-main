@@ -15,11 +15,24 @@ const { fileDigest } = require("../../deep/repo");
 const { ShutdownError, LeaseLostError } = require("../../core/errors");
 const { classifyPortalBody, isLoginPage } = require("./content");
 
+/**
+ * The portal file ids this sync's own file section lists. Only a section that was read (ok or partial) carries
+ * a list. A section that failed, or a record whose Plan Review or Attachments tab did not open, lists nothing
+ * from that store, so its stored rows are historical references and are not downloaded from.
+ */
+function currentlyListedFileIds(batch) {
+  const files = batch && batch.sections && batch.sections.files;
+  if (!files || (files.status !== "ok" && files.status !== "partial")) return new Set();
+  const items = (files.tables && files.tables.permit_documents) || [];
+  return new Set(items.map((item) => String(item && item.key)));
+}
+
 function createArlingtonFileCapture({ transport, repo, storage, env = process.env }) {
-  return async function afterPermit({ record, result, job, signal, heartbeat, progress }) {
+  return async function afterPermit({ record, batch, result, job, signal, heartbeat, progress }) {
     const metrics = {
       files_downloaded: 0, files_unchanged: 0, files_failed: 0, files_invalid: 0,
       files_deferred: 0, files_pending: 0, files_failed_open: 0, bytes_downloaded: 0,
+      files_not_listed: 0, files_section_unavailable: 0,
     };
     const permitId = result && result.permit_id;
     if (env.PERMIT_SYNC_ARLINGTON_SKIP_FILE_CAPTURE === "true" || (job && job.options && job.options.skip_file_capture === true)) return metrics;
@@ -28,6 +41,8 @@ function createArlingtonFileCapture({ transport, repo, storage, env = process.en
     if (typeof transport.focusRecord === "function") await transport.focusRecord(record);
 
     const docs = await repo.documents(permitId);
+    const listed = currentlyListedFileIds(batch);
+    let eplanUnavailable = false;
     const gate = policy.buildFileGate(docs, {
       limits: { maxFileBytes: Number.POSITIVE_INFINITY, maxAttempts: policy.captureLimits(env, job && job.options).maxAttempts },
     });
@@ -38,6 +53,16 @@ function createArlingtonFileCapture({ transport, repo, storage, env = process.en
         if (beat === false) throw new LeaseLostError();
       }
       if (!doc || doc.download_permitted !== true) continue;
+      // Files come only from the lists the portal exposes in this sync. A stored row the portal does not list now
+      // is left exactly as it is, and it is picked up again the first time a later sync lists it.
+      if (!listed.has(String(doc.portal_file_id))) {
+        metrics.files_not_listed += 1;
+        continue;
+      }
+      if (eplanUnavailable && String(doc.portal_file_id).startsWith("eplan:")) {
+        metrics.files_section_unavailable += 1;
+        continue;
+      }
       const decision = gate(doc.portal_file_id);
       if (!decision.download) {
         if (String(decision.reason || "").startsWith("retry_")) metrics.files_failed_open += 1;
@@ -80,6 +105,13 @@ function createArlingtonFileCapture({ transport, repo, storage, env = process.en
         else metrics.files_unchanged += 1;
       } catch (err) {
         if (err && (err.code === "safety_violation" || err.code === "session_ended" || err.code === "rate_limited" || err instanceof ShutdownError || err instanceof LeaseLostError)) throw err;
+        if (err && err.code === "section_unavailable") {
+          // The portal stopped offering ePlan for this record. Not a failed attempt: the row, its attempt count
+          // and its history stay untouched, and the next sync reconsiders the section.
+          eplanUnavailable = true;
+          metrics.files_section_unavailable += 1;
+          continue;
+        }
         await repo.recordDocument({
           documentId: doc.id, status: "failed", accessPath: "download",
           error: String((err && err.message) || "download_failed").slice(0, 300),

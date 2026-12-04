@@ -46,6 +46,19 @@ function retryEplanDownload(err, attempt) {
   return /Timeout \d+ms exceeded/i.test(String(err.message)) || err.code === "portal_changed" || err.code === "transient";
 }
 
+/** What Plan Review / ePlan reports when the portal does not offer the document list for this record. */
+const SECTION_UNAVAILABLE_STATES = new Set(["missing", "unavailable", "unused", "no_approved_sets"]);
+
+/**
+ * The portal did not offer this section. The stored file row is left as it is (nothing is recorded as a
+ * failed attempt) and the section is looked at again on the next sync.
+ */
+function sectionUnavailableError(state) {
+  const err = new Error(`portal_section_unavailable: ePlan documents are not offered by the portal (${String(state || "unknown")})`);
+  err.code = "section_unavailable";
+  return err;
+}
+
 /**
  * @param {{ postForm: Function, get: Function }} client
  * @param {{ plandocid: string, token: string, maxPolls?: number, pause?: Function }} input
@@ -105,4 +118,7 @@ async function downloadEplanDocument(client, { plandocid, token, dest = null, ma
   };
 }
 
-module.exports = { downloadEplanDocument, postPrepare, retryEplanDownload, STREAM_PATH, PREPARE_TIMEOUT_MS };
+module.exports = {
+  downloadEplanDocument, postPrepare, retryEplanDownload, sectionUnavailableError, SECTION_UNAVAILABLE_STATES,
+  STREAM_PATH, PREPARE_TIMEOUT_MS,
+};

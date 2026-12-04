@@ -13,7 +13,7 @@ const {
 } = require("./parse");
 const { parsePortalRecordId } = require("./normalize");
 const { decideRequest } = require("./guard");
-const { downloadEplanDocument, postPrepare, retryEplanDownload, PREPARE_TIMEOUT_MS } = require("./download");
+const { downloadEplanDocument, postPrepare, retryEplanDownload, sectionUnavailableError, SECTION_UNAVAILABLE_STATES, PREPARE_TIMEOUT_MS } = require("./download");
 const { streamHttpToFile } = require("./stream");
 const { classifyPortalBody, isLoginPage, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, browserActionable } = require("./content");
 const fs = require("node:fs");
@@ -1313,12 +1313,16 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             await paced(() => page.goto(capUrl(focused), { waitUntil: "domcontentloaded", timeout: 45000 }));
           }
           let frame = eplanFrame();
+          let opened = null;
           if (!frame) {
-            const opened = await openEplan();
+            opened = await openEplan();
             frame = (opened && opened.frame) || eplanFrame();
           }
           if (!frame) {
             await assertSession();
+            // This file was listed in this sync, so a first miss reopens the record once. If Plan Review still
+            // does not offer ePlan, the section is unavailable: nothing is recorded against the file.
+            if (attempt === 1 && opened && SECTION_UNAVAILABLE_STATES.has(opened.state)) throw sectionUnavailableError(opened.state);
             lastError = new PortalChangedError("ePlan frame is not open");
             continue;
           }
