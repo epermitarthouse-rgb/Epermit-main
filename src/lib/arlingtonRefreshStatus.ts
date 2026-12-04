@@ -43,7 +43,10 @@ export function arlingtonRefreshProgress(progress: PermitProgress | null | undef
   if (!unreadPart) return progress;
   const unread = NOT_FULLY_READ.exec(unreadPart)![1].split(', ').map((label) => SECTION_OF_LABEL[label] ?? label.toLowerCase());
   const stored = new Map(sectionStates.map((row) => [String(row.section ?? ''), String(row.status ?? '')]));
-  const outstanding = unread.filter((s) => INCOMPLETE.has(stored.get(s) ?? 'failed'));
+  // A complete Arlington file read opens Plan Review's Review Results, so it also read the comments (or that there
+  // were none). A later partial read overwrites a confirmed-empty comment state, but not the complete file read.
+  const covered = (s: string) => !INCOMPLETE.has(stored.get(s) ?? 'failed') || (s === 'reviews' && stored.get('files') === 'ok');
+  const outstanding = unread.filter((s) => !covered(s));
   const kept = arlingtonNames(unread.filter((s) => !outstanding.includes(s))).filter((name) => !arlingtonNames(outstanding).includes(name));
   const others = parts.filter((p) => p !== unreadPart);
   const lines = [...others];

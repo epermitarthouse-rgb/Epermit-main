@@ -34,6 +34,10 @@ describe('Arlington refresh outcome', () => {
     assert.equal(out?.message, 'Processing Status, Inspections not fully read; Record Details, Related Records, Attachments, Plan Review files, Plan Review comments did not fully reopen on this refresh; the last complete read is kept');
     const inspectionsOnly = arlingtonRefreshProgress(progress({ message: 'Tasks not fully read' }), states({ tasks: 'partial', workflows: 'ok' }));
     assert.equal(inspectionsOnly?.message, 'Processing Status, Inspections not fully read');
+    const comments = arlingtonRefreshProgress(progress({ message: 'Reviews not fully read' }), states({ reviews: 'partial', files: 'ok' }));
+    assert.equal(comments?.phase, 'completed', 'a complete file read included the Plan Review comments');
+    const noFiles = arlingtonRefreshProgress(progress({ message: 'Files, Reviews not fully read' }), states({ reviews: 'partial', files: 'partial' }));
+    assert.equal(noFiles?.message, 'Attachments, Plan Review files, Plan Review comments not fully read');
     const never = arlingtonRefreshProgress(progress({ message: 'Files not fully read' }), []);
     assert.equal(never?.phase, 'completed_with_warnings');
     assert.equal(never?.message, 'Attachments, Plan Review files not fully read');
