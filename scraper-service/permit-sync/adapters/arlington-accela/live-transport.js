@@ -309,6 +309,25 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     return { rows: parsed.rows, total: parsed.total, pageSize: parsed.pageSize || parsed.rows.length || 10 };
   }
 
+  async function recordListsShown() {
+    return page.evaluate(() => Boolean(document.querySelector('[id*="CapList2_gdvPermitList"], [id*="CapList4_gdvPermitList"]'))).catch(() => false);
+  }
+
+  /**
+   * My Records with neither the Building nor the Zoning list is a session that lost the account, not a record
+   * missing from it. After one reload it ends the run as a lost session, so the next attempt logs in again.
+   */
+  async function firstRecordsPage(moduleName) {
+    try {
+      return await listRecords(moduleName, 1);
+    } catch (err) {
+      if (!(err instanceof PortalChangedError) || await recordListsShown()) throw err;
+    }
+    await paced(() => page.goto(RECORDS, { waitUntil: "domcontentloaded", timeout: 45000 }));
+    if (!(await recordListsShown())) throw new SessionEndedError("Accela My Records showed no record lists");
+    return listRecords(moduleName, 1);
+  }
+
   function recordNumber(record) {
     return String((record && (record.permit_number || (record.fields && record.fields.permit_number))) || "");
   }
@@ -358,7 +377,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     }
     const parsed = parsePortalRecordId(id);
     if (parsed && number) {
-      const first = await listRecords(parsed.module, 1);
+      const first = await firstRecordsPage(parsed.module);
       const pageSize = first.pageSize || 10;
       const pages = Math.max(1, Math.ceil((first.total || 0) / pageSize));
       for (let pageNo = 1; pageNo <= pages && pageNo <= 12; pageNo += 1) {

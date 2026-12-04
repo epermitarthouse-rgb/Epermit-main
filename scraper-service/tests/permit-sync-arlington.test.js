@@ -12,6 +12,7 @@ const parse = require("../permit-sync/adapters/arlington-accela/parse");
 const norm = require("../permit-sync/adapters/arlington-accela/normalize");
 const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-accela/adapter");
 const { createArlingtonFileCapture } = require("../permit-sync/adapters/arlington-accela/capture");
+const { createArlingtonLiveTransport } = require("../permit-sync/adapters/arlington-accela/live-transport");
 const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, linkIsActionable, browserActionable } = require("../permit-sync/adapters/arlington-accela/content");
 const { buildBatch } = require("../permit-sync/core/ingest");
 const { keyedItem } = require("../permit-sync/core/canonical");
@@ -1604,4 +1605,61 @@ test("processing status checks the stage link it clicked, not the next link stil
   assert.match(body, /const link = await target\.elementHandle\(\)/);
   assert.equal(/target\.(click|evaluate)\(/.test(body.slice(body.indexOf("const link ="))), false);
   assert.match(body, /opened = await link\.evaluate\(stageIsOpen\)\.catch\(\(\) => false\)/);
+});
+
+/** A Playwright page stand-in for the record-opening path: the direct cap URL does not show the record. */
+function myRecordsPage({ lists }) {
+  const state = { url: "about:blank", lists: lists[0], gotos: [] };
+  let loads = 0;
+  const page = {
+    on() {}, async route() {}, async title() { return ""; }, frames() { return []; }, url() { return state.url; },
+    async goto(url) {
+      state.url = url;
+      state.gotos.push(url);
+      if (/MyRecordsCap\.aspx/.test(url)) { state.lists = lists[Math.min(loads, lists.length - 1)]; loads += 1; }
+    },
+    locator() {
+      return { first: () => ({ count: async () => 1, fill: async () => {}, click: async () => { state.url = "https://aca-prod.accela.com/ARLINGTONCO/Dashboard.aspx"; } }) };
+    },
+    async waitForURL() {}, async waitForTimeout() {},
+    async waitForFunction() { throw new Error("Timeout 8000ms exceeded"); },
+    async evaluate(fn, arg) {
+      const src = String(fn);
+      if (src.includes('return "missing"')) return state.lists.includes(arg) ? "open" : "missing";
+      if (src.includes("function section")) return false;
+      if (src.includes("gdvPermitList")) return state.lists.length > 0;
+      return false;
+    },
+  };
+  const transport = createArlingtonLiveTransport({
+    launchContext: async () => ({ context: { newPage: async () => page, cookies: async () => [] }, close: async () => {} }),
+    username: "acct", password: "pw",
+    env: { PERMIT_SYNC_ARLINGTON_MIN_INTERVAL_MS: "0", PERMIT_SYNC_ARLINGTON_MAX_INTERVAL_MS: "0" },
+  });
+  return { transport, state };
+}
+
+test("My Records with no record lists ends the run as a lost session, not a permit missing from My Records", async () => {
+  const record = { portal_record_id: "22BG2-00000-01J2X|Building", fields: { permit_number: "B2201029" } };
+
+  const lost = myRecordsPage({ lists: [[], []] });
+  const err = await (await lost.transport).focusRecord(record).catch((e) => e);
+  assert.equal(err.code, "session_ended");
+  assert.equal(err.message, "Accela My Records showed no record lists");
+  assert.equal(lost.state.gotos.filter((u) => /MyRecordsCap\.aspx/.test(u)).length, 2, "My Records is reloaded once before the run ends");
+
+  const zoningOnly = myRecordsPage({ lists: [["Zoning"]] });
+  const missing = await (await zoningOnly.transport).focusRecord(record).catch((e) => e);
+  assert.equal(missing.code, "portal_changed", "a list without this module stays a permit failure");
+  assert.equal(missing.message, "Building was not on My Records");
+  assert.equal(zoningOnly.state.gotos.filter((u) => /MyRecordsCap\.aspx/.test(u)).length, 1);
+
+  const { SessionEndedError } = require("../permit-sync/core/errors");
+  const adapter = createArlingtonAdapter({ transport: { async readPermit() { throw new SessionEndedError("Accela My Records showed no record lists"); } } });
+  await assert.rejects(adapter.fetchPermit(record), (e) => e.code === "session_ended", "no all-failed batch is applied for a lost session");
+  const capture = createArlingtonFileCapture({
+    transport: { async focusRecord() { throw new SessionEndedError("Accela My Records showed no record lists"); }, async downloadDocument() {} },
+    repo: { async documents() { return []; } }, storage: {}, env: {},
+  });
+  await assert.rejects(capture({ result: { permit_id: "p" }, batch: listingBatch([]), job: { id: "j" }, record }), (e) => e.code === "session_ended");
 });
