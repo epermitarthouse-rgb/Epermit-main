@@ -14,6 +14,37 @@ const { SafetyViolationError } = require("../../core/errors");
 const { classifyPortalBody, isLoginPage } = require("./content");
 
 const STREAM_PATH = "/PlanReviewIntegrated/Plan/DocumentStream";
+const PREPARE_TIMEOUT_MS = 120000;
+
+/**
+ * One Invoke or Poll POST. ePlan keeps preparing a document after the client gives up, and that
+ * work holds the ePlan session, so a slow prepare is given longer than Playwright's 30 second default.
+ * A request error keeps only its first line: the Playwright call log can carry request headers.
+ */
+async function postPrepare(request, url, fields, timeoutMs = PREPARE_TIMEOUT_MS) {
+  try {
+    return await request.post(url, { form: fields, timeout: timeoutMs });
+  } catch (err) {
+    const first = String((err && err.message) || "").split("\n")[0];
+    const step = /PollDownloadDocument/i.test(String(url)) ? "poll" : "invoke";
+    if (/Timeout \d+ms exceeded/i.test(first)) {
+      const timedOut = new Error(`eplan_prepare_timeout: ${step} did not answer within ${Math.round(timeoutMs / 1000)}s`);
+      timedOut.code = "eplan_prepare_timeout";
+      throw timedOut;
+    }
+    throw new Error(`eplan_${step}_request_failed: ${first.replace(/https?:\/\/\S+/g, "").slice(0, 160)}`);
+  }
+}
+
+/**
+ * A timed-out prepare is still running on the ePlan server. Reopening Plan Review behind it does not
+ * load the frame, so that file waits for the next pass instead of being retried here.
+ */
+function retryEplanDownload(err, attempt) {
+  if (attempt !== 0 || !err) return false;
+  if (err.code === "eplan_prepare_timeout") return false;
+  return /Timeout \d+ms exceeded/i.test(String(err.message)) || err.code === "portal_changed" || err.code === "transient";
+}
 
 /**
  * @param {{ postForm: Function, get: Function }} client
@@ -74,4 +105,4 @@ async function downloadEplanDocument(client, { plandocid, token, dest = null, ma
   };
 }
 
-module.exports = { downloadEplanDocument, STREAM_PATH };
+module.exports = { downloadEplanDocument, postPrepare, retryEplanDownload, STREAM_PATH, PREPARE_TIMEOUT_MS };

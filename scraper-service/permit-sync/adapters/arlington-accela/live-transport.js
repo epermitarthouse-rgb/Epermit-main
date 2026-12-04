@@ -13,7 +13,7 @@ const {
 } = require("./parse");
 const { parsePortalRecordId } = require("./normalize");
 const { decideRequest } = require("./guard");
-const { downloadEplanDocument } = require("./download");
+const { downloadEplanDocument, postPrepare, retryEplanDownload, PREPARE_TIMEOUT_MS } = require("./download");
 const { streamHttpToFile } = require("./stream");
 const { classifyPortalBody, isLoginPage, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, browserActionable } = require("./content");
 const fs = require("node:fs");
@@ -77,6 +77,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     maxIntervalMs: readMs(env, "PERMIT_SYNC_ARLINGTON_MAX_INTERVAL_MS", 20000),
   });
   log({ code: "pace", min_interval_ms: pace.interval() });
+  const prepareTimeoutMs = readMs(env, "PERMIT_SYNC_ARLINGTON_EPLAN_PREPARE_TIMEOUT_MS", PREPARE_TIMEOUT_MS);
   page.on("response", (res) => {
     try {
       const hit = limitFromStatus({
@@ -1325,7 +1326,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           const client = {
             postForm: async (pathname, fields) => {
               await pace.wait();
-              const res = await page.request.post(new URL(pathname, frame.url()).toString(), { form: fields });
+              const res = await postPrepare(page.request, new URL(pathname, frame.url()).toString(), fields, prepareTimeoutMs);
               const hit = limitFromStatus({
                 status: res.status(),
                 resourceType: "document",
@@ -1363,10 +1364,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             });
           } catch (err) {
             if (err && (err.code === "session_ended" || err.code === "safety_violation" || err.code === "rate_limited")) throw err;
-            const msg = String(err && err.message);
-            const interrupted = /Timeout \d+ms exceeded/i.test(msg) || (err && (err.code === "portal_changed" || err.code === "transient"));
             lastError = err;
-            if (attempt === 0 && interrupted) continue;
+            if (retryEplanDownload(err, attempt)) continue;
             throw err;
           }
         }

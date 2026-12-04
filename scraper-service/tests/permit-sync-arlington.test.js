@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 
 const { accelaDate, eplanGridDate } = require("../permit-sync/adapters/arlington-accela/dates");
 const { decideRequest } = require("../permit-sync/adapters/arlington-accela/guard");
-const { downloadEplanDocument } = require("../permit-sync/adapters/arlington-accela/download");
+const { downloadEplanDocument, postPrepare, retryEplanDownload, PREPARE_TIMEOUT_MS } = require("../permit-sync/adapters/arlington-accela/download");
 const parse = require("../permit-sync/adapters/arlington-accela/parse");
 const norm = require("../permit-sync/adapters/arlington-accela/normalize");
 const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-accela/adapter");
@@ -97,6 +97,46 @@ test("ePlan download waits for percent 100, then reads DocumentStream once", asy
     postForm: async () => ({ json: { ErrorMessage: "no", StreamID: null } }),
     get: async () => { throw new Error("stream should not be requested"); },
   }, { plandocid: "2831043", token: "t" }), /eplan_invoke_failed/);
+});
+
+test("a slow ePlan prepare gets a long timeout, a clean error, and no reopen retry behind it", async () => {
+  const seen = [];
+  const ok = await postPrepare({
+    async post(url, opts) {
+      seen.push(opts.timeout);
+      return { status: () => 200, url };
+    },
+  }, "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/InvokeDownloadDocument", { plandocid: "1366240" });
+  assert.equal(ok.status(), 200);
+  assert.deepEqual(seen, [PREPARE_TIMEOUT_MS]);
+  assert.ok(PREPARE_TIMEOUT_MS > 30000);
+
+  const playwrightTimeout = {
+    async post() {
+      throw new Error("apiRequestContext.post: Timeout 120000ms exceeded.\nCall log:\n  - → POST https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/PollDownloadDocument\n    - cookie: secret=1");
+    },
+  };
+  const timedOut = await postPrepare(playwrightTimeout, "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/PollDownloadDocument", {}).catch((err) => err);
+  assert.equal(timedOut.code, "eplan_prepare_timeout");
+  assert.equal(timedOut.message, "eplan_prepare_timeout: poll did not answer within 120s");
+  assert.equal(retryEplanDownload(timedOut, 0), false);
+
+  const network = await postPrepare({
+    async post() { throw new Error("apiRequestContext.post: read ECONNRESET https://prd-ermsaccela-az.arlingtonva.us/x\nCall log:\n    - cookie: secret=1"); },
+  }, "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/InvokeDownloadDocument", {}).catch((err) => err);
+  assert.match(network.message, /^eplan_invoke_request_failed: /);
+  assert.equal(/cookie|secret|https?:/i.test(network.message), false);
+
+  const stale = Object.assign(new Error("eplan_invoke_failed"), { code: "portal_changed" });
+  assert.equal(retryEplanDownload(stale, 0), true);
+  assert.equal(retryEplanDownload(stale, 1), false);
+  assert.equal(retryEplanDownload(Object.assign(new Error("eplan_poll_not_ready"), { code: "transient" }), 0), true);
+  assert.equal(retryEplanDownload(new Error("page.goto: Timeout 45000ms exceeded."), 0), true);
+
+  const transport = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  assert.match(transport, /postPrepare\(page\.request, /);
+  assert.equal(/page\.request\.post\(/.test(transport), false);
+  assert.match(transport, /retryEplanDownload\(err, attempt\)/);
 });
 
 test("My Records skips drafts and ePlan plandocid comes from the Download input name", () => {
