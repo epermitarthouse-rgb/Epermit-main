@@ -1365,3 +1365,38 @@ test("worker + database: short, partial and failed listings never remove stored 
   assert.equal(await removed(), 0);
   assert.equal(await h.count("permits"), 4);
 });
+
+test("a rate-limited Arlington run records its cooldown, and a new job of the account waits it out (other adapters are untouched)", async () => {
+  const { runJob } = require("../permit-sync/core/worker");
+  const { RateLimitedError } = require("../permit-sync/core/errors");
+  const { loadLatestCooldown, cooldownRemaining } = require("../permit-sync/adapters/arlington-accela/resume");
+  const run = async (adapterKey) => {
+    const calls = { heartbeat: [], finish: [] };
+    const rpc = {
+      heartbeat: async (...a) => { calls.heartbeat.push(a); return true; },
+      finish: async (...a) => { calls.finish.push(a); },
+      log: async () => {}, release: async () => false, progress: async () => {},
+    };
+    const t0 = Date.parse("2026-12-04T10:00:00.000Z");
+    await runJob({
+      job: { id: "j1", adapter_key: adapterKey, credential_id: "c1", attempt_count: 1, checkpoint: {} },
+      rpc, workerId: "w", now: () => t0,
+      openAdapter: async () => { throw new RateLimitedError("slow", 1800); },
+    });
+    return { calls, t0 };
+  };
+  const arl = await run("arlington-accela");
+  const saved = arl.calls.heartbeat[0][3];
+  assert.equal(saved.portal_cooldown_until, new Date(arl.t0 + 1800 * 1000).toISOString(), "the 30 minute wait is stored with the checkpoint");
+  assert.equal(arl.calls.finish[0][3], "rate_limited");
+  assert.equal(arl.calls.finish[0][7], 1800);
+  const other = await run("dc-projectdox");
+  assert.equal(other.calls.heartbeat[0][3].portal_cooldown_until, undefined, "other adapters keep their checkpoint as before");
+
+  const rows = [{ checkpoint: { done: [] } }, { checkpoint: saved }];
+  const chain = { select: () => chain, eq: () => chain, order: () => chain, limit: () => chain, then: (resolve) => resolve({ data: rows, error: null }) };
+  const found = await loadLatestCooldown({ from: () => chain }, "c1");
+  assert.equal(found.portal_cooldown_until, saved.portal_cooldown_until);
+  assert.equal(cooldownRemaining(found, arl.t0 + 60000), 1740000);
+  assert.equal(await loadLatestCooldown({ from: () => { throw new Error("down"); } }, "c1"), null);
+});

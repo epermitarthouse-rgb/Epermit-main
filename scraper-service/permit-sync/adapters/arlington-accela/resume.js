@@ -125,7 +125,31 @@ async function loadPriorCheckpoint(supabase, credentialId) {
   }
 }
 
+/**
+ * The latest portal cooldown any recent job of this credential recorded (the worker writes it when the portal rate
+ * limits a run). A new job, even one started by hand after the earlier job gave up, waits it out. Unreadable = none.
+ */
+async function loadLatestCooldown(supabase, credentialId) {
+  if (!supabase || !credentialId || typeof supabase.from !== "function") return null;
+  try {
+    let query = supabase.from("permit_sync_jobs").select("checkpoint, updated_at").eq("credential_id", credentialId);
+    if (query && typeof query.order === "function") query = query.order("updated_at", { ascending: false });
+    if (query && typeof query.limit === "function") query = query.limit(8);
+    const res = await query;
+    const rows = res && Array.isArray(res.data) ? res.data : [];
+    let latest = 0;
+    for (const row of rows) {
+      const t = Date.parse(row && row.checkpoint && row.checkpoint.portal_cooldown_until);
+      if (Number.isFinite(t) && t > latest) latest = t;
+    }
+    return latest > 0 ? { portal_cooldown_until: new Date(latest).toISOString() } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 module.exports = {
+  loadLatestCooldown,
   recordsNavigation,
   discoveryFromCheckpoint,
   cooldownRemaining,

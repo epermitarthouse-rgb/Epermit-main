@@ -474,9 +474,10 @@ function buildOpenAdapter({
    */
   async function openArlington({ job, username, password, loginUrl, downstream }) {
     const { arlingtonLoginUrl } = require("./adapters/arlington-accela/live-transport");
-    const { cooldownRemaining, loadPriorCheckpoint, discoveryPlan, loadKnownPermitIds } = require("./adapters/arlington-accela/resume");
+    const { cooldownRemaining, loadPriorCheckpoint, loadLatestCooldown, discoveryPlan, loadKnownPermitIds } = require("./adapters/arlington-accela/resume");
     const prior = await loadPriorCheckpoint(supabase, job.credential_id);
-    const waitMs = Math.max(cooldownRemaining(job && job.checkpoint), cooldownRemaining(prior));
+    const recorded = await loadLatestCooldown(supabase, job.credential_id);
+    const waitMs = Math.max(cooldownRemaining(job && job.checkpoint), cooldownRemaining(prior), cooldownRemaining(recorded));
     if (waitMs > 0) {
       throw new RateLimitedError("Arlington portal cooldown has not elapsed", Math.ceil(waitMs / 1000));
     }

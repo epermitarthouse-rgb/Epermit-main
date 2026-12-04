@@ -316,6 +316,10 @@ async function runJob({ job, rpc, openAdapter, workerId, leaseTtlSeconds = 300, 
       await rpc.finish(job.id, workerId, "failed", c.code, safeMessage(err), metrics, true, c.retryAfterSeconds).catch(() => null);
       return { outcome: "failed", code: c.code, metrics, checkpoint };
     }
+    // Arlington only: remember when the portal may be contacted again, so a later job of this account waits too.
+    if (job.adapter_key === "arlington-accela" && c.code === "rate_limited") {
+      checkpoint.portal_cooldown_until = new Date(now() + (c.retryAfterSeconds || 1800) * 1000).toISOString();
+    }
     await rpc.heartbeat(job.id, workerId, leaseTtlSeconds, checkpoint).catch(() => false);
     await rpc.finish(job.id, workerId, c.outcome, c.code, safeMessage(err), metrics, c.retryable, c.retryAfterSeconds);
     return { outcome: c.outcome, code: c.code, metrics, checkpoint };
