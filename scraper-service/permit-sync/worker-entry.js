@@ -474,15 +474,18 @@ function buildOpenAdapter({
    */
   async function openArlington({ job, username, password, loginUrl, downstream }) {
     const { arlingtonLoginUrl } = require("./adapters/arlington-accela/live-transport");
-    const { cooldownRemaining, loadPriorCheckpoint } = require("./adapters/arlington-accela/resume");
+    const { cooldownRemaining, loadPriorCheckpoint, discoveryPlan, loadKnownPermitIds } = require("./adapters/arlington-accela/resume");
     const prior = await loadPriorCheckpoint(supabase, job.credential_id);
     const waitMs = Math.max(cooldownRemaining(job && job.checkpoint), cooldownRemaining(prior));
     if (waitMs > 0) {
       throw new RateLimitedError("Arlington portal cooldown has not elapsed", Math.ceil(waitMs / 1000));
     }
-    const forceDiscovery = String(env.PERMIT_SYNC_ARLINGTON_FORCE_DISCOVERY || "") === "true";
-    const alreadyDiscovered = job && job.checkpoint && Array.isArray(job.checkpoint.discovered) && job.checkpoint.discovered.length > 0;
-    const catalog = forceDiscovery || alreadyDiscovered ? null : prior;
+    // Scheduled runs and Refresh all list Building and Zoning first; targeted retries and resumed jobs keep
+    // their saved inventory (see discoveryPlan). Listing never removes a permit on a short or partial read.
+    const plan = discoveryPlan(job, { force: String(env.PERMIT_SYNC_ARLINGTON_FORCE_DISCOVERY || "") === "true" });
+    const catalog = plan.discover ? null : prior;
+    const baseline = plan.discover ? { checkpoint: prior, knownIds: () => loadKnownPermitIds(supabase, job.credential_id, job.adapter_key) } : null;
+    log({ code: "arlington_discovery_plan", step: plan.reason, state: plan.discover ? "list" : "reuse" });
     const make = createArlingtonTransport || require("./adapters/arlington-accela/live-transport").createArlingtonLiveTransport;
     const transport = await make({ launchContext, username, password, loginUrl: arlingtonLoginUrl(loginUrl), env, log });
     try {
@@ -495,7 +498,7 @@ function buildOpenAdapter({
         env,
       });
       return {
-        adapter: createArlingtonAdapter({ transport, catalog }),
+        adapter: createArlingtonAdapter({ transport, catalog, baseline }),
         afterPermit: async (ctx) => {
           const files = await capture(ctx);
           const followed = downstream ? await downstream(ctx) : null;

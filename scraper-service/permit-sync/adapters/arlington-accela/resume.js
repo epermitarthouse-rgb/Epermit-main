@@ -59,6 +59,55 @@ function resumePlan(prior, { keepDone = false, redo = [] } = {}) {
   };
 }
 
+/**
+ * When a job lists My Records itself and when it reuses the saved inventory.
+ *
+ *  - A checkpoint that already carries an inventory is a targeted retry or an interrupted job being resumed:
+ *    it keeps that inventory and never lists again.
+ *  - A scheduled job, and a manual job with no permit scope (Refresh all, Sync now, a retry of a full run),
+ *    lists Building and Zoning first so new permits are found before the incremental pass.
+ *  - A manual job scoped to specific permits (a single-permit refresh) reads only those and reuses the inventory.
+ *  - A job with no trigger keeps the older reuse behavior.
+ * `force` (PERMIT_SYNC_ARLINGTON_FORCE_DISCOVERY) lists for any job that has no inventory of its own.
+ */
+function discoveryPlan(job, { force = false } = {}) {
+  const checkpoint = job && job.checkpoint;
+  if (checkpoint && Array.isArray(checkpoint.discovered) && checkpoint.discovered.length > 0) {
+    return { discover: false, reason: "checkpoint_inventory" };
+  }
+  if (force) return { discover: true, reason: "forced" };
+  const trigger = String((job && job.trigger) || "");
+  const scope = job && job.options && Array.isArray(job.options.only_portal_record_ids) ? job.options.only_portal_record_ids : null;
+  if (trigger === "scheduled") return { discover: true, reason: "scheduled" };
+  if (trigger === "manual") {
+    return scope && scope.length > 0 ? { discover: false, reason: "targeted_refresh" } : { discover: true, reason: "refresh_all" };
+  }
+  return { discover: false, reason: "no_trigger" };
+}
+
+/**
+ * Portal record ids this credential currently holds as live permits (linked and seen, not removed).
+ * A fresh listing that does not contain one of them is never trusted to remove it.
+ */
+async function loadKnownPermitIds(supabase, credentialId, adapterKey = "arlington-accela") {
+  if (!supabase || !credentialId || typeof supabase.from !== "function") throw new Error("no database client for the stored permit ids");
+  const permitIds = [];
+  for (let from = 0; ; from += 1000) {
+    const res = await supabase.from("permit_source_links").select("permit_id").eq("credential_id", credentialId).is("unseen_since", null).range(from, from + 999);
+    if (!res || res.error) throw new Error("permit_source_links read failed");
+    const rows = Array.isArray(res.data) ? res.data : [];
+    for (const row of rows) if (row && row.permit_id) permitIds.push(row.permit_id);
+    if (rows.length < 1000) break;
+  }
+  const ids = new Set();
+  for (let i = 0; i < permitIds.length; i += 100) {
+    const res = await supabase.from("permits").select("portal_record_id").in("id", permitIds.slice(i, i + 100)).eq("adapter_key", adapterKey).is("removed_from_portal_at", null);
+    if (!res || res.error) throw new Error("permits read failed");
+    for (const row of Array.isArray(res.data) ? res.data : []) if (row && row.portal_record_id) ids.add(String(row.portal_record_id));
+  }
+  return ids;
+}
+
 async function loadPriorCheckpoint(supabase, credentialId) {
   if (!supabase || !credentialId || typeof supabase.from !== "function") return null;
   try {
@@ -81,5 +130,7 @@ module.exports = {
   discoveryFromCheckpoint,
   cooldownRemaining,
   resumePlan,
+  discoveryPlan,
+  loadKnownPermitIds,
   loadPriorCheckpoint,
 };

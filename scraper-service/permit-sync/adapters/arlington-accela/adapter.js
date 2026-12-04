@@ -27,31 +27,74 @@ function failed(sourceKind, err) {
   return { status: "failed", sourceKind, error: short(err) };
 }
 
-function createArlingtonAdapter({ transport, catalog = null }) {
+/** A listing problem that may be temporary (page did not load, wrong range). Session, rate-limit and guard errors are not. */
+function listingProblem(err) {
+  const code = err && err.code;
+  return !code || code === "portal_changed" || code === "transient";
+}
+
+function moduleOf(portalRecordId) {
+  const at = String(portalRecordId).lastIndexOf("|");
+  return at >= 0 ? String(portalRecordId).slice(at + 1) : "";
+}
+
+/**
+ * @param {object} opts
+ * @param {object} opts.transport
+ * @param {object|null} [opts.catalog] a saved inventory to reuse as-is, without listing My Records (targeted retries)
+ * @param {{ checkpoint?: object|null, knownIds?: () => Promise<Set<string>> }|null} [opts.baseline] what the account
+ *   already holds, used only when listing: saved records stand in for a section that could not be read, and a listing
+ *   that is missing any known permit is flagged incomplete so nothing is removed on its word.
+ */
+function createArlingtonAdapter({ transport, catalog = null, baseline = null }) {
   if (!transport) throw new Error("transport is required");
 
   async function discover() {
     const saved = discoveryFromCheckpoint(catalog);
     if (saved) return saved;
+    const savedInventory = discoveryFromCheckpoint(baseline && baseline.checkpoint);
     const records = [];
     const seen = new Set();
     const skipped = [];
+    const reasons = [];
+    const failedModules = new Set();
+    let firstError = null;
+    let listedModules = 0;
     let portalTotal = 0;
-    let pagesComplete = true;
     for (const module of n.MODULES) {
-      const first = await transport.listRecords(module, 1);
-      if (!first || !Array.isArray(first.rows) || !Number.isInteger(first.total)) {
-        throw new PortalChangedError(`${module} listing has no rows or total`);
+      let first;
+      try {
+        first = await transport.listRecords(module, 1);
+        if (!first || !Array.isArray(first.rows) || !Number.isInteger(first.total)) {
+          throw new PortalChangedError(`${module} listing has no rows or total`);
+        }
+      } catch (err) {
+        if (!listingProblem(err)) throw err;
+        firstError = firstError || err;
+        failedModules.add(module);
+        reasons.push(`${module} listing failed: ${short(err)}`);
+        continue;
       }
+      listedModules += 1;
       portalTotal += first.total;
       const pageSize = first.pageSize || first.rows.length || 10;
       const pages = Math.max(1, Math.ceil(first.total / pageSize));
       const rows = [...first.rows];
       for (let p = 2; p <= pages; p += 1) {
-        const page = await transport.listRecords(module, p);
-        rows.push(...((page && page.rows) || []));
+        try {
+          const page = await transport.listRecords(module, p);
+          rows.push(...((page && page.rows) || []));
+        } catch (err) {
+          if (!listingProblem(err)) throw err;
+          failedModules.add(module);
+          reasons.push(`${module} page ${p} failed: ${short(err)}`);
+          break;
+        }
       }
-      if (rows.length !== first.total) pagesComplete = false;
+      if (!failedModules.has(module) && rows.length !== first.total) {
+        failedModules.add(module);
+        reasons.push(`${module} read ${rows.length} of ${first.total} rows`);
+      }
       for (const row of rows) {
         if (row.draft || !row.cap1) {
           skipped.push(row.permitNumber || "draft");
@@ -62,6 +105,8 @@ function createArlingtonAdapter({ transport, catalog = null }) {
           rec = n.discoveryRecord({ ...row, module: row.module || module });
         } catch (_) {
           skipped.push(row.permitNumber || null);
+          failedModules.add(module);
+          reasons.push(`${module} row ${row.permitNumber || "?"} could not be identified`);
           continue;
         }
         if (seen.has(rec.portal_record_id)) continue;
@@ -69,11 +114,52 @@ function createArlingtonAdapter({ transport, catalog = null }) {
         records.push(rec);
       }
     }
+
+    // Nothing could be listed at all: no new permits can be found, so there is nothing to apply.
+    if (listedModules === 0) {
+      if (!savedInventory) throw firstError;
+      // The saved inventory still drives the incremental pass; the run records that it was not a fresh listing.
+      return {
+        records: savedInventory.records,
+        expectedTotal: savedInventory.expectedTotal,
+        complete: false,
+        skipped: [],
+        reasons,
+        fallback: true,
+      };
+    }
+
+    // A section that could not be fully read keeps its saved permits in this run's incremental pass.
+    if (savedInventory && failedModules.size) {
+      for (const rec of savedInventory.records) {
+        if (failedModules.has(moduleOf(rec.portal_record_id)) && !seen.has(rec.portal_record_id)) {
+          seen.add(rec.portal_record_id);
+          records.push(rec);
+        }
+      }
+    }
+
+    // Any permit the account already holds that this listing lacks: a short or glitched listing never removes it.
+    const known = new Set(savedInventory ? savedInventory.records.map((r) => r.portal_record_id) : []);
+    if (baseline && typeof baseline.knownIds === "function") {
+      try {
+        for (const id of await baseline.knownIds()) known.add(String(id));
+      } catch (err) {
+        failedModules.add("baseline");
+        reasons.push(`stored permits could not be checked: ${short(err)}`);
+      }
+    }
+    const missing = [...known].filter((id) => !seen.has(id));
+    if (missing.length) reasons.push(`${missing.length} stored permit(s) were not in the listing`);
+
+    const complete = failedModules.size === 0 && missing.length === 0;
     return {
       records,
-      expectedTotal: pagesComplete ? records.length : portalTotal,
-      complete: pagesComplete,
+      expectedTotal: complete ? records.length : portalTotal,
+      complete,
       skipped,
+      reasons,
+      fallback: false,
     };
   }
 

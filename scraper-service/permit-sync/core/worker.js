@@ -161,9 +161,16 @@ async function runJob({ job, rpc, openAdapter, workerId, leaseTtlSeconds = 300, 
       metrics.discovered = d.records.length;
       metrics.expected_total = d.expectedTotal;
       metrics.discovery_complete = res.complete;
-      if (!res.complete) {
+      // How the inventory was obtained, for the job's history: a fresh listing, a reused saved inventory, or a
+      // saved inventory standing in for a listing that failed (the run is then never trusted to remove anything).
+      if (d.reused || d.fallback) metrics.discovery_source = d.fallback ? "saved_inventory_fallback" : "saved_inventory";
+      if (Array.isArray(d.reasons) && d.reasons.length) metrics.discovery_reasons = d.reasons.slice(0, 10);
+      if (d.fallback) {
         metrics.warnings += 1;
-        await event("warn", "discovery_incomplete", `${d.records.length}/${d.expectedTotal}`, { skipped: d.skipped || [] });
+        await event("warn", "discovery_fallback", `listing failed; the saved inventory of ${d.records.length} permits is used for this run`, { reasons: d.reasons || [] });
+      } else if (!res.complete) {
+        metrics.warnings += 1;
+        await event("warn", "discovery_incomplete", `${d.records.length}/${d.expectedTotal}`, { skipped: d.skipped || [], reasons: d.reasons || [] });
       }
       await beat();
     }

@@ -832,7 +832,7 @@ test("an incomplete discovery checkpoint still has to list the portal", async ()
     catalog: { discovery_complete: false, discovered: [{ portal_record_id: "26REC-00000-009BF|Building", fields: {} }] },
   });
   await assert.rejects(adapter.discover(), (err) => err && err.code === "portal_changed");
-  assert.equal(calls, 1);
+  assert.equal(calls, 2, "each section is tried once; nothing was listed, so nothing is invented");
 });
 
 test("Arlington pace matches the shared throttle gap and backs off without sending the next request", async () => {
@@ -1052,4 +1052,316 @@ test("a partial refresh keeps a complete section and an Accela-only file list ke
   )).rows;
   assert.equal(snaps.length, 1);
   assert.equal(snaps[0].payload.groups[0].rows[0].permitNumber, "COFO26-00417");
+});
+
+// ---------------------------------------------------------------------------------------------
+// New-permit discovery: when a job lists My Records, when it reuses the saved inventory, and the
+// guarantee that a temporary, short or partial listing never removes a stored permit.
+// ---------------------------------------------------------------------------------------------
+
+const SAVED_BUILDING = "26REC-00000-009BF|Building";
+const SAVED_ZONING = "26REC-00000-00DW4|Zoning";
+
+function capRow(module, cap3, number) {
+  return { permitNumber: number, module, cap1: "26REC", cap2: "00000", cap3, statusRaw: "Finaled", draft: false };
+}
+
+/** A listing transport. `sections` = { Building: rows[], Zoning: rows[] }; `fail` = (module, page) => Error|null. */
+function listingTransport(sections, { fail = () => null, pageSize = 10 } = {}) {
+  const calls = [];
+  return {
+    calls,
+    async listRecords(module, page) {
+      calls.push(`${module}:${page}`);
+      const err = fail(module, page);
+      if (err) throw err;
+      const all = sections[module] || [];
+      return { rows: all.slice((page - 1) * pageSize, page * pageSize), total: all.length, pageSize };
+    },
+    async readPermit() { return {}; },
+    async close() {},
+  };
+}
+
+const savedCheckpoint = (ids = [SAVED_BUILDING, SAVED_ZONING]) => ({
+  discovery_complete: true,
+  expected_total: ids.length,
+  discovered: ids.map((id) => ({ portal_record_id: id, fields: { permit_number: id.split("|")[0] } })),
+});
+
+test("discoveryPlan: scheduled and Refresh all list first; targeted retries and resumed jobs reuse the inventory", () => {
+  const { discoveryPlan } = require("../permit-sync/adapters/arlington-accela/resume");
+  const seeded = savedCheckpoint().discovered;
+  assert.deepEqual(discoveryPlan({ trigger: "scheduled", checkpoint: {}, options: {} }), { discover: true, reason: "scheduled" });
+  assert.deepEqual(discoveryPlan({ trigger: "manual", checkpoint: {}, options: {} }), { discover: true, reason: "refresh_all" });
+  assert.deepEqual(discoveryPlan({ trigger: "manual", checkpoint: {} }), { discover: true, reason: "refresh_all" });
+  assert.deepEqual(discoveryPlan({ trigger: "manual", checkpoint: {}, options: { only_portal_record_ids: [] } }), { discover: true, reason: "refresh_all" });
+  assert.equal(discoveryPlan({ trigger: "manual", checkpoint: {}, options: { only_portal_record_ids: [SAVED_BUILDING] } }).discover, false);
+  assert.equal(discoveryPlan({ trigger: "manual", checkpoint: {}, options: { only_portal_record_ids: [SAVED_BUILDING] } }).reason, "targeted_refresh");
+  // A checkpoint that carries an inventory (retry script with keepDone/redo, or an interrupted job) is never re-listed.
+  for (const trigger of ["scheduled", "manual", undefined]) {
+    assert.deepEqual(discoveryPlan({ trigger, checkpoint: { discovered: seeded, done: [] }, options: {} }), { discover: false, reason: "checkpoint_inventory" });
+  }
+  assert.equal(discoveryPlan({ trigger: "manual", checkpoint: { discovered: seeded }, options: {} }, { force: true }).discover, false);
+  // Older jobs without a trigger keep the previous behavior; the env switch still forces a listing when there is no inventory.
+  assert.equal(discoveryPlan({ checkpoint: {} }).discover, false);
+  assert.equal(discoveryPlan({ checkpoint: {} }, { force: true }).reason, "forced");
+  assert.equal(discoveryPlan(null).discover, false);
+  const { resumePlan } = require("../permit-sync/adapters/arlington-accela/resume");
+  const retry = resumePlan(savedCheckpoint(), { keepDone: true, redo: [SAVED_BUILDING] });
+  assert.equal(discoveryPlan({ trigger: "manual", checkpoint: retry, options: {} }).discover, false, "a targeted retry seeded by resumePlan keeps its saved inventory");
+});
+
+test("openArlington lists for scheduled and Refresh all jobs and reuses the inventory for retries and resumed jobs", async () => {
+  process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY = process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY || Buffer.alloc(32, 7).toString("base64");
+  const enc = require("../app/services/portal-credentials/portal-credentials-crypto").encryptPortalPassword("secret");
+  const prior = savedCheckpoint();
+  const supabase = {
+    from(table) {
+      const chain = {
+        select() { return chain; }, eq() { return chain; }, is() { return chain; }, in() { return chain; },
+        order() { return chain; }, limit() { return chain; }, range() { return chain; },
+        then(resolve) {
+          const data = table === "permit_sync_jobs" ? [{ checkpoint: prior }]
+            : table === "permit_source_links" ? [{ permit_id: "p1" }, { permit_id: "p2" }]
+              : table === "permits" ? [{ portal_record_id: SAVED_BUILDING }, { portal_record_id: SAVED_ZONING }] : [];
+          resolve({ data, error: null });
+        },
+        async single() {
+          if (table === "portal_credentials") return { data: { portal_username: "acct", portal_password: enc, login_url: "https://aca-prod.accela.com/ARLINGTONCO/Login.aspx" }, error: null };
+          return { data: { settings: {} }, error: null };
+        },
+      };
+      return chain;
+    },
+  };
+  const sections = () => ({
+    Building: [capRow("Building", "009BF", "CTBO26-01812"), capRow("Building", "0NEW1", "CTBO26-09999")],
+    Zoning: [capRow("Zoning", "00DW4", "COFO26-00417")],
+  });
+  async function run(job, env = {}) {
+    const transport = listingTransport(sections());
+    const open = worker.buildOpenAdapter({
+      supabase, env: { PERMIT_SYNC_MODE: "deep", ...env },
+      launchContext: async () => { throw new Error("browser should be created by the transport"); },
+      createArlingtonTransport: async () => transport,
+      lock: async () => {},
+    });
+    const session = await open({ adapter_key: "arlington-accela", credential_id: "c1", checkpoint: {}, options: {}, ...job });
+    const found = await session.adapter.discover();
+    await session.close();
+    return { found, listed: transport.calls.length };
+  }
+
+  for (const trigger of ["scheduled", "manual"]) {
+    const { found, listed } = await run({ trigger });
+    assert.ok(listed >= 2, `${trigger} lists Building and Zoning`);
+    assert.equal(found.reused, undefined);
+    assert.ok(found.records.some((r) => r.portal_record_id === "26REC-00000-0NEW1|Building"), `${trigger} finds the new permit`);
+    assert.equal(found.complete, true, "every stored permit was listed again");
+    assert.equal(found.records.length, 3);
+  }
+
+  const targeted = await run({ trigger: "manual", options: { only_portal_record_ids: [SAVED_BUILDING] } });
+  assert.equal(targeted.listed, 0);
+  assert.equal(targeted.found.reused, true);
+  assert.equal(targeted.found.records.length, 2, "a targeted refresh keeps the saved inventory");
+
+  const resumed = await run({ trigger: "scheduled", checkpoint: { discovered: prior.discovered, done: [SAVED_ZONING] } });
+  assert.equal(resumed.listed, 0, "an interrupted job does not list again");
+  const retryJob = await run({ trigger: "manual", checkpoint: require("../permit-sync/adapters/arlington-accela/resume").resumePlan(prior, { keepDone: true, redo: [SAVED_BUILDING] }) });
+  assert.equal(retryJob.listed, 0);
+  assert.equal(retryJob.found.reused, true);
+  assert.equal((await run({ trigger: "manual", options: { only_portal_record_ids: [SAVED_BUILDING] } }, { PERMIT_SYNC_ARLINGTON_FORCE_DISCOVERY: "true" })).listed >= 2, true);
+});
+
+test("loadKnownPermitIds returns the live permits this credential holds and fails closed on a read error", async () => {
+  const { loadKnownPermitIds } = require("../permit-sync/adapters/arlington-accela/resume");
+  const filters = [];
+  const client = (links, permits, error = null) => ({
+    from(table) {
+      const chain = {
+        select() { return chain; },
+        eq(col, v) { filters.push(`${table}.${col}=${v}`); return chain; },
+        is(col, v) { filters.push(`${table}.${col} is ${v}`); return chain; },
+        in() { return chain; }, range() { return chain; },
+        then(resolve) { resolve({ data: table === "permit_source_links" ? links : permits, error }); },
+      };
+      return chain;
+    },
+  });
+  const ids = await loadKnownPermitIds(client([{ permit_id: "p1" }], [{ portal_record_id: SAVED_BUILDING }]), "cred-1", "arlington-accela");
+  assert.deepEqual([...ids], [SAVED_BUILDING]);
+  assert.ok(filters.includes("permit_source_links.credential_id=cred-1"));
+  assert.ok(filters.includes("permit_source_links.unseen_since is null"));
+  assert.ok(filters.includes("permits.adapter_key=arlington-accela"));
+  assert.ok(filters.includes("permits.removed_from_portal_at is null"));
+  await assert.rejects(loadKnownPermitIds(client([], [], { message: "boom" }), "cred-1"));
+});
+
+test("discovery that lists everything marks the listing complete and finds new permits", async () => {
+  const adapter = createArlingtonAdapter({
+    transport: listingTransport({
+      Building: [capRow("Building", "009BF", "A"), capRow("Building", "0NEW1", "B")],
+      Zoning: [capRow("Zoning", "00DW4", "Z")],
+    }),
+    baseline: { checkpoint: savedCheckpoint(), knownIds: async () => new Set([SAVED_BUILDING, SAVED_ZONING]) },
+  });
+  const found = await adapter.discover();
+  assert.equal(found.complete, true);
+  assert.equal(found.records.length, 3);
+  assert.deepEqual(found.reasons, []);
+});
+
+test("a short, empty, or partly read listing is flagged incomplete so nothing can be removed", async () => {
+  const baseline = () => ({ checkpoint: savedCheckpoint(), knownIds: async () => new Set([SAVED_BUILDING, SAVED_ZONING]) });
+  const portalChanged = () => new (require("../permit-sync/core/errors").PortalChangedError)("page did not load");
+
+  // The portal itself reports a short list (a stored permit is missing): consistent counts, still not trusted.
+  const short = await createArlingtonAdapter({
+    transport: listingTransport({ Building: [capRow("Building", "0NEW1", "B")], Zoning: [capRow("Zoning", "00DW4", "Z")] }), baseline: baseline(),
+  }).discover();
+  assert.equal(short.complete, false);
+  assert.ok(short.reasons.some((r) => /stored permit/.test(r)));
+  assert.ok(short.records.some((r) => r.portal_record_id === "26REC-00000-0NEW1|Building"), "the new permit is still found");
+
+  // An empty portal answer (zero rows, zero total) with permits on file.
+  const empty = await createArlingtonAdapter({ transport: listingTransport({ Building: [], Zoning: [] }), baseline: baseline() }).discover();
+  assert.equal(empty.complete, false);
+
+  // Zoning never loads: its saved permits stay in the incremental pass, and new Building permits are still found.
+  const noZoning = await createArlingtonAdapter({
+    transport: listingTransport({ Building: [capRow("Building", "009BF", "A"), capRow("Building", "0NEW1", "B")], Zoning: [capRow("Zoning", "00DW4", "Z")] }, { fail: (m) => (m === "Zoning" ? portalChanged() : null) }),
+    baseline: baseline(),
+  }).discover();
+  assert.equal(noZoning.complete, false);
+  assert.equal(noZoning.fallback, false);
+  assert.deepEqual(noZoning.records.map((r) => r.portal_record_id).sort(), [SAVED_BUILDING, SAVED_ZONING, "26REC-00000-0NEW1|Building"].sort());
+
+  // Page 2 of Building fails after page 1 was read.
+  const rows = Array.from({ length: 12 }, (_, i) => capRow("Building", `0B${String(i).padStart(3, "0")}`, `P${i}`));
+  const page2 = await createArlingtonAdapter({
+    transport: listingTransport({ Building: rows, Zoning: [capRow("Zoning", "00DW4", "Z")] }, { fail: (m, p) => (m === "Building" && p === 2 ? new Error("navigation timeout") : null) }),
+    baseline: baseline(),
+  }).discover();
+  assert.equal(page2.complete, false);
+  assert.ok(page2.records.some((r) => r.portal_record_id === SAVED_BUILDING), "saved Building permits stay in the pass");
+  assert.ok(page2.records.length >= 11);
+
+  // The stored-permit lookup fails: the listing cannot be checked, so it is not complete.
+  const unknown = await createArlingtonAdapter({
+    transport: listingTransport({ Building: [capRow("Building", "009BF", "A")], Zoning: [capRow("Zoning", "00DW4", "Z")] }),
+    baseline: { checkpoint: savedCheckpoint(), knownIds: async () => { throw new Error("db down"); } },
+  }).discover();
+  assert.equal(unknown.complete, false);
+  assert.ok(unknown.reasons.some((r) => /could not be checked/.test(r)));
+
+  // A listing problem on every section falls back to the saved inventory and says so.
+  const down = await createArlingtonAdapter({
+    transport: listingTransport({}, { fail: () => portalChanged() }), baseline: baseline(),
+  }).discover();
+  assert.equal(down.fallback, true);
+  assert.equal(down.complete, false);
+  assert.deepEqual(down.records.map((r) => r.portal_record_id).sort(), [SAVED_BUILDING, SAVED_ZONING].sort());
+
+  // With no saved inventory the original error stands, so the job fails instead of inventing a list.
+  await assert.rejects(
+    createArlingtonAdapter({ transport: listingTransport({}, { fail: () => portalChanged() }), baseline: { checkpoint: null, knownIds: async () => new Set() } }).discover(),
+    (err) => err && err.code === "portal_changed",
+  );
+
+  // Session, rate-limit and guard errors are not listing problems: they abort the job.
+  const { RateLimitedError, SessionEndedError } = require("../permit-sync/core/errors");
+  await assert.rejects(createArlingtonAdapter({ transport: listingTransport({}, { fail: () => new RateLimitedError("slow", 30) }), baseline: baseline() }).discover(), (err) => err.code === "rate_limited");
+  await assert.rejects(createArlingtonAdapter({ transport: listingTransport({}, { fail: () => new SessionEndedError() }), baseline: baseline() }).discover(), (err) => err.code === "session_ended");
+});
+
+test("worker + database: short, partial and failed listings never remove stored permits; a full one finds new permits", async () => {
+  const { createDeepDb } = require("./helpers/permit-sync-deep");
+  const { pgliteWorkerRpc } = require("./helpers/permit-sync-rpc");
+  const { runOnce } = require("../permit-sync/core/worker");
+  const { PortalChangedError } = require("../permit-sync/core/errors");
+  const h = await createDeepDb();
+  const adminId = "71000000-0000-4000-8000-000000000001";
+  const ownerId = "71000000-0000-4000-8000-000000000002";
+  const credId = "71000000-0000-4000-8000-0000000000a1";
+  const envelope = '{"pc_v":"1","iv":"aXY=","at":"YXQ=","ct":"Y3Q="}';
+  await h.db.query(`INSERT INTO auth.users (id, email) VALUES ($1, $2), ($3, $4)`, [adminId, "a@test.invalid", ownerId, "o@test.invalid"]);
+  await h.db.query(`INSERT INTO public.profiles (user_id) VALUES ($1), ($2) ON CONFLICT (user_id) DO NOTHING`, [adminId, ownerId]);
+  await h.db.query(`INSERT INTO public.user_roles (user_id, role) VALUES ($1, 'admin')`, [adminId]);
+  await h.db.query(
+    `INSERT INTO public.portal_credentials (id, user_id, jurisdiction, portal_username, portal_password, permit_number) VALUES ($1, $2, 'Arlington County - Accela', 'arl-acct@example.test', $3, 'CTBO26-01812')`,
+    [credId, ownerId, envelope],
+  );
+  const admin = (sql, params = []) => h.db.transaction(async (tx) => {
+    await tx.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [adminId]);
+    await tx.exec(`SET LOCAL ROLE authenticated`);
+    return (await tx.query(sql, params)).rows;
+  });
+  await admin(`SELECT admin_set_permit_sync_source($1, 'arlington-accela', false, '{}'::jsonb)`, [credId]);
+  await admin(
+    `SELECT public.admin_set_permit_sync_schedule(p_credential_id => $1, p_enabled => true, p_schedule => $2::jsonb, p_deep_defaults => NULL, p_max_attempts => NULL)`,
+    [credId, JSON.stringify({ frequency: "daily", time: "06:00", timezone: "America/New_York" })],
+  );
+  const rpc = pgliteWorkerRpc(h, { mode: "deep" });
+  const knownIds = async () => new Set((await h.db.query(
+    `SELECT p.portal_record_id FROM permits p JOIN permit_source_links l ON l.permit_id = p.id
+      WHERE l.credential_id = $1 AND l.unseen_since IS NULL AND p.removed_from_portal_at IS NULL AND p.adapter_key = 'arlington-accela'`, [credId],
+  )).rows.map((r) => r.portal_record_id));
+  let inventory = null;
+  async function scheduled(transport) {
+    await h.db.query(`UPDATE permit_sync_sources SET schedule_enabled_at = now() - interval '1 day', last_scheduled_at = NULL WHERE credential_id = $1`, [credId]);
+    assert.equal(await h.svc(`SELECT enqueue_permit_sync_runs()`), 1);
+    const events = [];
+    const logging = { ...rpc, log: async (...a) => { events.push(a[3]); return rpc.log(...a); } };
+    const result = await runOnce({
+      rpc: logging, workerId: "w1",
+      openAdapter: async () => ({ adapter: createArlingtonAdapter({ transport, baseline: { checkpoint: inventory, knownIds } }), close: async () => {} }),
+    });
+    const job = (await h.db.query(`SELECT trigger, status, checkpoint FROM permit_sync_jobs ORDER BY created_at DESC LIMIT 1`)).rows[0];
+    return { result, events, job };
+  }
+  const removed = () => h.count("permits", "removed_from_portal_at IS NOT NULL");
+  const full = () => ({
+    Building: [capRow("Building", "009BF", "A"), capRow("Building", "00B02", "B")],
+    Zoning: [capRow("Zoning", "00DW4", "Z")],
+  });
+
+  // First listing: everything found, complete, nothing removed.
+  const first = await scheduled(listingTransport(full()));
+  assert.equal(first.job.trigger, "scheduled");
+  assert.equal(first.result.metrics.discovery_complete, true);
+  assert.equal(await h.count("permits"), 3);
+  assert.equal(await removed(), 0);
+  inventory = first.job.checkpoint;
+
+  // The portal answers short but self-consistent (a glitch): flagged incomplete, nothing removed, history kept.
+  const shortList = await scheduled(listingTransport({ Building: [capRow("Building", "009BF", "A")], Zoning: [capRow("Zoning", "00DW4", "Z")] }));
+  assert.equal(shortList.result.metrics.discovery_complete, false);
+  assert.equal(shortList.result.outcome, "completed_with_warnings");
+  assert.ok(shortList.events.includes("discovery_incomplete"));
+  assert.equal(await removed(), 0);
+  assert.equal(await h.count("permits"), 3);
+
+  // Zoning cannot be listed while Building has a new permit: the new permit is stored, nothing is removed.
+  const grown = full();
+  grown.Building.push(capRow("Building", "0NEW1", "C"));
+  const partial = await scheduled(listingTransport(grown, { fail: (m) => (m === "Zoning" ? new PortalChangedError("Zoning did not open") : null) }));
+  assert.equal(partial.result.metrics.discovery_complete, false);
+  assert.equal(await h.count("permits"), 4, "the new Building permit was discovered");
+  assert.equal(await removed(), 0);
+
+  // Every listing fails: the saved inventory runs the incremental pass, the skip is recorded, nothing is removed.
+  const down = await scheduled(listingTransport({}, { fail: () => new PortalChangedError("My Records did not open") }));
+  assert.ok(down.events.includes("discovery_fallback"));
+  assert.equal(down.result.metrics.discovery_source, "saved_inventory_fallback");
+  assert.equal(down.result.metrics.discovery_complete, false);
+  assert.equal(await removed(), 0);
+  assert.equal(await h.count("permits"), 4);
+
+  // A complete listing is trusted again, including the new permit.
+  const recovered = await scheduled(listingTransport(grown));
+  assert.equal(recovered.result.metrics.discovery_complete, true);
+  assert.equal(await removed(), 0);
+  assert.equal(await h.count("permits"), 4);
 });
