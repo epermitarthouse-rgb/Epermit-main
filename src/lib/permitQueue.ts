@@ -4,6 +4,7 @@
  * so the pages and the tests share one definition. Data access stays in centralPermits.ts.
  */
 import type { PermitListRow } from '@/lib/centralPermits';
+import { classifyDocument, classifyReport, reportPortalLimit, usesPortalLimitRules } from '@/lib/permitRefreshStatus';
 
 type Row = Record<string, unknown>;
 
@@ -105,6 +106,8 @@ export type DocumentViewState = 'viewable' | 'not_downloadable' | 'not_captured'
  */
 export function documentViewState(doc: Row): DocumentViewState {
   if (doc.download_status === 'stored' && str(doc.storage_path)) return 'viewable';
+  // A recorded failure is a failed capture even when the folder is marked non-downloadable.
+  if (doc.download_status === 'failed') return 'not_captured';
   if (doc.download_permitted === false || doc.download_status === 'not_permitted') return 'not_downloadable';
   return 'not_captured';
 }
@@ -116,16 +119,44 @@ export const DOCUMENT_VIEW_LABEL: Record<DocumentViewState, string> = {
 };
 
 const PORTAL_RENDER_MESSAGE = "Document could not be rendered by the Prince George's County portal. No downloadable content was available.";
+const PORTAL_NOT_SERVED_MESSAGE = "The portal could not provide this file (it answered \"not found\"). No copy is available.";
 const DEFERRED_STREAK_MESSAGE = "This file was not opened. Earlier files failed in the county viewer, and this one stays queued.";
 const DEFERRED_BUDGET_MESSAGE = "This file was not opened because the permit's file pass reached its time limit. It stays queued.";
+const OVERSIZE_MESSAGE = "Too large to capture. The file is over our capture size limit.";
+const QUEUED_MESSAGE = "Not downloaded yet. It stays queued for the next refresh.";
 
-/** The files table copy for a row. A classified county failure replaces the generic captured/downloadable label. */
-export function documentCopyLabel(doc: Row): string {
+/** What a file row reads: the three view states plus the captures that are queued, too large or portal-limited. */
+export type DocumentCopyState = DocumentViewState | 'queued' | 'too_large' | 'portal_unavailable';
+
+/**
+ * A view-only ProjectDox file (no download control) that was never attempted is waiting for the viewer capture;
+ * it is not "not downloadable". Other portals keep the generic wording (`adapterKey` unset keeps it everywhere).
+ */
+export function documentCopyState(doc: Row, adapterKey?: unknown): DocumentCopyState {
+  const view = documentViewState(doc);
+  if (view === 'viewable') return view;
+  const error = str(doc.download_error);
+  if (doc.download_status === 'failed') {
+    if (/portal_document_not_rendered/i.test(error)) return 'portal_unavailable';
+    if (doc.download_permitted === false && /answered 404 \(RetrieveFile\)/i.test(error)) return 'portal_unavailable';
+    return 'not_captured';
+  }
+  if (doc.download_status === 'deferred_oversize') return 'too_large';
+  if (usesPortalLimitRules(adapterKey) && !Number(doc.capture_attempts ?? 0) && !error) return 'queued';
+  return view;
+}
+
+/** The files table copy for a row. A classified portal failure replaces the generic captured/downloadable label. */
+export function documentCopyLabel(doc: Row, adapterKey?: unknown): string {
   if (documentViewState(doc) === 'viewable') return DOCUMENT_VIEW_LABEL.viewable;
   const error = str(doc.download_error);
   if (/portal_document_not_rendered/i.test(error)) return PORTAL_RENDER_MESSAGE;
   if (/deferred_after_repeated_portal_render/i.test(error)) return DEFERRED_STREAK_MESSAGE;
   if (/deferred_permit_file_budget/i.test(error)) return DEFERRED_BUDGET_MESSAGE;
+  const state = documentCopyState(doc, adapterKey);
+  if (state === 'portal_unavailable') return PORTAL_NOT_SERVED_MESSAGE;
+  if (state === 'too_large') return OVERSIZE_MESSAGE;
+  if (state === 'queued') return QUEUED_MESSAGE;
   return DOCUMENT_VIEW_LABEL[documentViewState(doc)];
 }
 
@@ -133,28 +164,39 @@ export function documentCopyLabel(doc: Row): string {
 
 export interface ContentPill {
   label: string;
-  tone: 'good' | 'warn';
+  /** `default` (grey): everything not stored is something the portal does not provide. */
+  tone: 'good' | 'warn' | 'default';
 }
 
-/** "9 of 72 files stored · 61 pending · 2 too large": what is stored, not whether the metadata read worked. */
-export function filesContentPill(documents: Row[]): ContentPill | null {
+/**
+ * "9 of 72 files stored · 61 pending · 2 too large": what is stored, not whether the metadata read worked. With an
+ * `adapterKey` that has portal-limit rules, files the portal cannot provide are counted apart ("3 unavailable on
+ * portal") and are not amber.
+ */
+export function filesContentPill(documents: Row[], adapterKey?: unknown): ContentPill | null {
   const docs = documents.filter((d) => !d.removed_at);
   if (!docs.length) return null;
   const stored = docs.filter((d) => documentViewState(d) === 'viewable').length;
   const deferred = docs.filter((d) => d.download_status === 'deferred_oversize').length;
-  const pending = docs.length - stored - deferred;
+  const portal = docs.filter((d) => classifyDocument(adapterKey, d) === 'portal_limitation').length;
+  const pending = docs.length - stored - deferred - portal;
   const parts = [`${stored} of ${docs.length} files stored`];
   if (pending) parts.push(`${pending} pending`);
   if (deferred) parts.push(`${deferred} too large`);
-  return { label: parts.join(' · '), tone: stored === docs.length ? 'good' : 'warn' };
+  if (portal) parts.push(`${portal} unavailable on portal`);
+  const tone = stored === docs.length ? 'good' : pending || deferred ? 'warn' : 'default';
+  return { label: parts.join(' · '), tone };
 }
 
-/** "4 of 5 reports": report contents captured out of the reports the portal lists. */
-export function reportsContentPill(reports: Row[]): ContentPill | null {
+/** "4 of 5 reports": report contents captured out of the reports the portal lists; portal-limited ones are named apart. */
+export function reportsContentPill(reports: Row[], adapterKey?: unknown, viewerErrorReportKeys?: ReadonlySet<string>): ContentPill | null {
   const list = reports.filter((r) => !r.removed_at);
   if (!list.length) return null;
   const captured = list.filter((r) => r.content_status === 'captured').length;
-  return { label: `${captured} of ${list.length} reports`, tone: captured === list.length ? 'good' : 'warn' };
+  const portal = list.filter((r) => classifyReport(adapterKey, r, viewerErrorReportKeys) === 'portal_limitation').length;
+  const label = `${captured} of ${list.length} reports${portal ? ` · ${portal} unavailable on portal` : ''}`;
+  const tone = captured === list.length ? 'good' : captured + portal === list.length ? 'default' : 'warn';
+  return { label, tone };
 }
 
 export interface FileGroup {
@@ -282,12 +324,19 @@ export function reportParameterNames(error: unknown): string[] | null {
   )];
 }
 
-/** Content-column wording. A parameter prompt is not a failed import. */
-export function reportContentLabel(report: Row): string {
+/** Content-column wording. A parameter prompt, a missing workflow or a report-server error is not a failed import. */
+export function reportContentLabel(report: Row, viewerErrorReportKeys?: ReadonlySet<string>): string {
   const names = reportContentState(report) === 'failed' ? reportParameterNames(report.content_error) : null;
-  if (!names) return REPORT_CONTENT_LABEL[reportContentState(report)];
-  const list = names.length ? ` (${names.join(', ')})` : '';
-  return `Needs extra parameters${list}. Not imported.`;
+  if (names) {
+    const list = names.length ? ` (${names.join(', ')})` : '';
+    return `Needs extra parameters${list}. Not imported.`;
+  }
+  if (reportContentState(report) === 'failed') {
+    const limit = reportPortalLimit(report, viewerErrorReportKeys);
+    if (limit === 'needs_workflow') return 'Not available yet. The portal lists this report without a workflow.';
+    if (limit === 'viewer_error') return "Not available from the portal. Its report viewer shows a server configuration error.";
+  }
+  return REPORT_CONTENT_LABEL[reportContentState(report)];
 }
 
 /** Structured rows from an Excel export: an array of objects or of arrays. Anything else yields none. */

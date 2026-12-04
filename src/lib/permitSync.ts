@@ -6,7 +6,9 @@
 
 export type PermitPhase =
   | 'queued' | 'authenticating' | 'reading_info' | 'capturing_reviews' | 'downloading_files' | 'exporting_reports'
-  | 'retrying' | 'completed' | 'completed_with_warnings' | 'failed' | 'cancelled' | 'skipped';
+  | 'retrying' | 'completed' | 'completed_with_warnings' | 'failed' | 'cancelled' | 'skipped'
+  /** Client-only (never stored): finished, and what remains is something the portal does not provide. */
+  | 'completed_with_portal_limits';
 
 export type JobStatus =
   | 'queued' | 'running' | 'retry_wait' | 'waiting_user' | 'completed' | 'completed_with_warnings'
@@ -34,6 +36,8 @@ export interface PermitProgress {
   updated_at: string | null;
   next_attempt_at: string | null;
   last_success_at: string | null;
+  /** Client-only: what the portal does not provide, shown beside a refresh that still has outstanding items. */
+  portal_note?: string | null;
 }
 
 export interface SyncJobSummary {
@@ -131,6 +135,7 @@ const PHASE_LABEL: Record<PermitPhase, string> = {
   retrying: 'Waiting to retry',
   completed: 'Completed',
   completed_with_warnings: 'Completed with outstanding items',
+  completed_with_portal_limits: 'Completed with portal limitations',
   failed: 'Failed',
   cancelled: 'Cancelled',
   skipped: 'Not processed',
@@ -150,6 +155,9 @@ export function phaseTone(phase: PermitPhase | null | undefined): ProgressTone {
   if (phase === 'cancelled' || phase === 'skipped') return 'default';
   return 'info';
 }
+
+/** Phases that carry a message under the status (worker detail for outstanding items, the portal limits). */
+export const MESSAGE_PERMIT_PHASES: ReadonlySet<PermitPhase> = new Set(['completed_with_warnings', 'completed_with_portal_limits', 'failed']);
 
 const JOB_PHASE_LABEL: Record<Exclude<JobPhase, null>, string> = {
   queued: 'Queued',
@@ -206,10 +214,25 @@ export function permitCountsLine(p: Pick<PermitProgress, 'files_total' | 'files_
   return parts.length ? parts.join(' · ') : null;
 }
 
-/** Batch line: permits done of total, and those with outstanding items or that failed. */
-export function batchLine(job: SyncJobSummary): string {
+/** How the permits a job finished "with warnings" split once each is sorted by its portal's rules. */
+export interface WarningSplit {
+  outstanding: number;
+  portalLimits: number;
+}
+
+/**
+ * Batch line: permits done of total, and those with outstanding items or that failed. With a `split`, only permits
+ * with work still owed on our side are "with outstanding items"; the rest are "with portal limitations". `'pending'`
+ * leaves the warning count out until the split is known.
+ */
+export function batchLine(job: SyncJobSummary, split?: WarningSplit | 'pending'): string {
   const parts = [`${job.permits_done} of ${job.permits_total} permits`];
-  if (job.permits_with_warnings) parts.push(`${job.permits_with_warnings} with outstanding items`);
+  if (split === 'pending') {
+    // not known yet: say nothing rather than the portal-agnostic count
+  } else if (split) {
+    if (split.outstanding) parts.push(`${split.outstanding} with outstanding items`);
+    if (split.portalLimits) parts.push(`${split.portalLimits} with portal limitations`);
+  } else if (job.permits_with_warnings) parts.push(`${job.permits_with_warnings} with outstanding items`);
   if (job.permits_failed) parts.push(`${job.permits_failed} not completed`);
   if (job.files_total) parts.push(`${job.files_captured} of ${job.files_total} files`);
   if (job.reports_total) parts.push(`${job.reports_captured} of ${job.reports_total} reports`);

@@ -23,6 +23,8 @@ import {
   retryPermitSyncJob,
   setPermitSyncSchedule,
   loadPermitProgress,
+  loadRefreshEvidence,
+  confirmViewerErrorReports,
   searchPermits,
   sectionTone,
   type CentralPermitsClient,
@@ -44,6 +46,7 @@ function fakeClient(tables: Record<string, Record<string, unknown>[]>, rpcResult
       let rows = [...(tables[table] ?? [])];
       const builder = {
         eq(col: string, v: unknown) { call.ops.push(['eq', [col, v]]); rows = rows.filter((r) => r[col] === v); return builder; },
+        neq(col: string, v: unknown) { call.ops.push(['neq', [col, v]]); rows = rows.filter((r) => r[col] !== v); return builder; },
         in(col: string, vs: unknown[]) { call.ops.push(['in', [col, vs]]); rows = rows.filter((r) => vs.includes(r[col])); return builder; },
         range(from: number, to: number) { call.ops.push(['range', [from, to]]); rows = rows.slice(from, to + 1); return builder; },
         is(col: string, v: null) { call.ops.push(['is', [col, v]]); rows = rows.filter((r) => (r[col] ?? null) === v); return builder; },
@@ -305,5 +308,59 @@ describe('central permits data layer', () => {
     assert.equal(sectionTone('failed'), 'bad');
     assert.equal(sectionTone('absent'), 'default');
     assert.deepEqual(currentRows([{ id: 1 }, { id: 2, removed_at: '2026-01-01' }]).map((r) => r.id), [1]);
+  });
+});
+
+describe('refresh evidence for the queue (page-scoped, existing RLS reads only)', () => {
+  const tables = {
+    permits: [
+      { id: 'dc1', adapter_key: 'dc-projectdox', status_raw: 'In Review', review_cycle: '1' },
+      { id: 'arl1', adapter_key: 'arlington-accela', status_raw: 'Issued', review_cycle: null },
+    ],
+    permit_section_state: [
+      { permit_id: 'dc1', section: 'reviews', status: 'partial', last_error: null, item_count: 4 },
+      { permit_id: 'arl1', section: 'files', status: 'ok', last_error: null, item_count: 2 },
+    ],
+    permit_documents: [
+      { id: 'a', permit_id: 'dc1', download_status: 'stored', removed_at: null },
+      { id: 'b', permit_id: 'dc1', download_status: 'failed', removed_at: null, download_error: 'x' },
+      { id: 'c', permit_id: 'arl1', download_status: 'pending', removed_at: null },
+    ],
+    permit_reports: [
+      { id: 'r1', permit_id: 'dc1', report_key: '12', content_status: 'failed', content_error: 'report rendered without an exported file', removed_at: null },
+      { id: 'r2', permit_id: 'dc1', report_key: '4', content_status: 'captured', content_error: null, removed_at: null },
+    ],
+    permit_report_contents: [
+      { id: 'c1', permit_id: 'dc1', report_key: '12', text_content: 'Report Viewer Configuration Error: HTTP Handler has not been registered' },
+      { id: 'c2', permit_id: 'dc1', report_key: '4', text_content: 'a normal report' },
+    ],
+  };
+
+  it('reads sections for every permit, files and reports only for the ProjectDox ones, and skips stored files', async () => {
+    const { client, calls } = fakeClient(tables);
+    __centralPermitsTestHooks.setClient(client);
+    const out = await loadRefreshEvidence(['dc1', 'arl1', 'dc1']);
+    assert.deepEqual([...out.keys()].sort(), ['arl1', 'dc1']);
+    const dc = out.get('dc1')!;
+    assert.equal(dc.adapter_key, 'dc-projectdox');
+    assert.equal(dc.sections.length, 1);
+    assert.deepEqual(dc.documents?.map((d) => d.id), ['b'], 'the stored file is not fetched');
+    assert.deepEqual(dc.reports?.map((r) => r.report_key), ['12'], 'only reports not captured are kept');
+    assert.deepEqual([...(dc.viewerErrorReportKeys ?? [])], ['12'], 'confirmed from the stored report text');
+    const arl = out.get('arl1')!;
+    assert.deepEqual(arl.documents, [], 'Arlington files are not read');
+    assert.ok(!calls.some((c) => c.name === 'permit_documents' && c.ops.some((o) => o[0] === 'in' && (o[1][1] as string[]).includes('arl1'))));
+    assert.ok(calls.filter((c) => c.kind === 'from').every((c) => ['permits', 'permit_section_state', 'permit_documents', 'permit_reports', 'permit_report_contents'].includes(c.name)));
+  });
+
+  it('a failed report is not called a server error unless its stored text says so, and a read error confirms nothing', async () => {
+    const { client } = fakeClient(tables);
+    __centralPermitsTestHooks.setClient(client);
+    const got = await confirmViewerErrorReports([{ permit_id: 'dc1', report_key: '12' }, { permit_id: 'dc1', report_key: '4' }]);
+    assert.deepEqual([...(got.get('dc1') ?? [])], ['12']);
+    assert.equal((await confirmViewerErrorReports([])).size, 0);
+    const broken = { from() { throw new Error('boom'); }, rpc() { return Promise.resolve({ data: null, error: null }); } } as unknown as CentralPermitsClient;
+    __centralPermitsTestHooks.setClient(broken);
+    assert.equal((await confirmViewerErrorReports([{ permit_id: 'dc1', report_key: '12' }])).size, 0);
   });
 });

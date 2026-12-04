@@ -17,6 +17,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { currentRows, type PermitDetail } from "@/lib/centralPermits";
 import { classifySectionState, sectionStateMap, type PermitSection } from "@/lib/permitSections";
+import { classifyDocument, classifyReport, portalLimitedSections, usesPortalLimitRules } from "@/lib/permitRefreshStatus";
 import {
   PERMIT_QUEUE_TABS,
   filesContentPill,
@@ -56,6 +57,8 @@ export interface PermitQueueDetailViewProps {
   busyDocumentId?: string | null;
   /** Reports tab: stored exports, the open helper and the row-details viewer. Omit for a read-only list. */
   reportsActions?: ReportsActions;
+  /** report_keys whose stored rendering is the report server's own error page (a portal limitation). */
+  viewerErrorReportKeys?: ReadonlySet<string>;
 }
 
 /** Permit Queue detail (D-064): tabs in the DC portal's order, read-only, diagnostics for admins only. */
@@ -70,6 +73,7 @@ export function PermitQueueDetailView({
   onViewDocument,
   busyDocumentId,
   reportsActions,
+  viewerErrorReportKeys,
 }: PermitQueueDetailViewProps) {
   if (str(d.permit.adapter_key) === "arlington-accela") {
     return (
@@ -97,23 +101,38 @@ export function PermitQueueDetailView({
     reports: currentRows(d.reports).length,
     reviews: currentRows(d.comments).length,
   };
+  const adapterKey = str(p.adapter_key);
+  const portalRules = usesPortalLimitRules(adapterKey);
+  /** Sections this portal limits (informational, not outstanding work); empty for portals without rules. */
+  const portalSections = portalRules
+    ? portalLimitedSections(adapterKey, { statusRaw: p.status_raw, reviewCycle: p.review_cycle, sections: d.sections, viewerErrorReportKeys })
+    : new Set<string>();
   const contentPills: Partial<Record<PermitQueueTab, ContentPill | null>> = {
-    files: filesContentPill(d.documents),
-    reports: reportsContentPill(d.reports),
+    files: filesContentPill(d.documents, adapterKey),
+    reports: reportsContentPill(d.reports, adapterKey, viewerErrorReportKeys),
   };
   /** The section read state, unless it was read fine and the tab has content to count: then what is stored. */
   const tabPill = (t: PermitQueueTab) => {
     const read = classifySectionState(state(TAB_SECTIONS[t][0])).status;
     const content = contentPills[t];
     if (read === "ok" && content) return <StatusPill tone={content.tone} data-permit-content-pill={t}>{content.label}</StatusPill>;
+    if (portalSections.has(TAB_SECTIONS[t][0])) return <StatusPill tone="default" data-permit-portal-limit={t}>Portal limitation</StatusPill>;
     return <ExtractionStatusPill status={read} />;
   };
   const incomplete = PERMIT_QUEUE_TABS.filter((t) =>
     TAB_SECTIONS[t].some((s) => {
       const c = classifySectionState(state(s)).status;
-      return c !== "ok" && c !== "absent";
+      return c !== "ok" && c !== "absent" && !portalSections.has(s);
     }),
   );
+  const portalTabs = portalRules
+    ? PERMIT_QUEUE_TABS.filter((t) =>
+        !incomplete.includes(t) &&
+        (TAB_SECTIONS[t].some((s) => portalSections.has(s)) ||
+          (t === "files" && d.documents.some((doc) => !doc.removed_at && classifyDocument(adapterKey, doc) === "portal_limitation")) ||
+          (t === "reports" && d.reports.some((r) => !r.removed_at && classifyReport(adapterKey, r, viewerErrorReportKeys) === "portal_limitation"))),
+      )
+    : [];
 
   return (
     <div className="space-y-6">
@@ -138,6 +157,13 @@ export function PermitQueueDetailView({
           tone="warn"
           title="Some tabs are not fully captured"
           detail={`${incomplete.map((t) => tabLabel(t)).join(", ")}: see the status on each tab.`}
+        />
+      ) : null}
+      {portalTabs.length ? (
+        <AlertBanner
+          tone="info"
+          title="Some content is not available from the portal"
+          detail={`${portalTabs.map((t) => tabLabel(t)).join(", ")}: the portal does not provide everything for these tabs, so there is nothing more for us to capture.`}
         />
       ) : null}
 
@@ -172,7 +198,7 @@ export function PermitQueueDetailView({
                 </div>
               ) : null}
               {t === "files" ? (
-                <FilesSectionView folders={d.folders} documents={d.documents} state={state("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+                <FilesSectionView folders={d.folders} documents={d.documents} state={state("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} adapterKey={adapterKey} />
               ) : null}
               {t === "status" ? (
                 <div className="space-y-6">
@@ -182,7 +208,7 @@ export function PermitQueueDetailView({
               ) : null}
               {t === "info" ? <InfoSectionView permit={p} state={state("info")} snapshots={d.snapshots} /> : null}
               {t === "reports" ? (
-                <ReportsSectionView reports={d.reports} state={state("reports")} actions={reportsActions} />
+                <ReportsSectionView reports={d.reports} state={state("reports")} actions={reportsActions} viewerErrorReportKeys={viewerErrorReportKeys} />
               ) : null}
               {t === "reviews" ? <ReviewsSectionView comments={d.comments} responses={d.responses} state={state("reviews")} /> : null}
             </Panel>

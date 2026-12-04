@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { assertPermitWritesAllowed } from '@/lib/localPermitInspection';
+import { VIEWER_ERROR_TEXT, usesPortalLimitRules, type RefreshEvidence } from '@/lib/permitRefreshStatus';
 import type { PermitProgress, RefreshResult, SyncJobProgress, SyncSourceOverview } from '@/lib/permitSync';
 
 /**
@@ -14,6 +15,7 @@ type QueryResult<T> = { data: T | null; error: QueryError | null; count?: number
 
 interface FilterBuilder<T> extends PromiseLike<QueryResult<T[]>> {
   eq(column: string, value: unknown): FilterBuilder<T>;
+  neq(column: string, value: unknown): FilterBuilder<T>;
   in(column: string, values: readonly unknown[]): FilterBuilder<T>;
   is(column: string, value: null): FilterBuilder<T>;
   order(column: string, opts?: { ascending?: boolean; nullsFirst?: boolean }): FilterBuilder<T>;
@@ -437,6 +439,96 @@ export async function loadPermitProgress(permitIds: string[]): Promise<Map<strin
 
 export async function loadSyncJobProgress(jobId: string): Promise<SyncJobProgress> {
   return unwrap(await client().rpc('get_permit_sync_job_progress', { p_job_id: jobId }), 'get_permit_sync_job_progress') as SyncJobProgress;
+}
+
+const EVIDENCE_CHUNK = 100;
+
+/**
+ * Which failed reports are the report server's own configuration-error page. The stored text of the report (not
+ * just the failure code) is the proof, so a report we merely failed to capture is never mistaken for one.
+ * Returns report_keys per permit id. Any read error returns nothing (nothing is then treated as a portal limit).
+ */
+export async function confirmViewerErrorReports(candidates: Array<{ permit_id: string; report_key: string }>): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  if (!candidates.length) return out;
+  const wanted = new Set(candidates.map((c) => `${c.permit_id}:${c.report_key}`));
+  const permitIds = [...new Set(candidates.map((c) => c.permit_id))];
+  const keys = [...new Set(candidates.map((c) => c.report_key))];
+  try {
+    for (let i = 0; i < permitIds.length; i += EVIDENCE_CHUNK) {
+      const part = permitIds.slice(i, i + EVIDENCE_CHUNK);
+      const rows = await fetchAllRows('permit_report_contents', {
+        columns: 'permit_id,report_key,text_content',
+        filter: (q) => q.in('permit_id', part).in('report_key', keys),
+        order: [['permit_id', true], ['report_key', true], ['id', true]],
+      });
+      for (const r of rows) {
+        const permitId = String(r.permit_id ?? '');
+        const key = String(r.report_key ?? '');
+        if (!wanted.has(`${permitId}:${key}`) || !VIEWER_ERROR_TEXT.test(String(r.text_content ?? ''))) continue;
+        out.set(permitId, (out.get(permitId) ?? new Set<string>()).add(key));
+      }
+    }
+  } catch {
+    return new Map();
+  }
+  return out;
+}
+
+export interface PermitRefreshEvidence extends RefreshEvidence {
+  adapter_key: string;
+}
+
+/**
+ * Stored detail behind the refresh outcome of the given permits (a page of the queue, or the permits of one job):
+ * section states, and for the ProjectDox portals the files and reports that are not captured. Existing
+ * RLS-covered reads only. Files that are stored are not fetched.
+ */
+export async function loadRefreshEvidence(permitIds: string[]): Promise<Map<string, PermitRefreshEvidence>> {
+  const ids = [...new Set(permitIds.filter(Boolean))];
+  const out = new Map<string, PermitRefreshEvidence>();
+  for (let i = 0; i < ids.length; i += EVIDENCE_CHUNK) {
+    const part = ids.slice(i, i + EVIDENCE_CHUNK);
+    const permits = await fetchAllRows('permits', { columns: 'id,adapter_key,status_raw,review_cycle', filter: (q) => q.in('id', part), order: [['id', true]] });
+    const sections = await fetchAllRows('permit_section_state', {
+      columns: 'permit_id,section,status,last_error,item_count',
+      filter: (q) => q.in('permit_id', part),
+      order: [['permit_id', true], ['section', true]],
+    });
+    const deep = permits.filter((p) => usesPortalLimitRules(p.adapter_key)).map((p) => String(p.id));
+    const documents = deep.length
+      ? await fetchAllRows('permit_documents', {
+          columns: 'id,permit_id,download_status,download_permitted,capture_attempts,download_error,storage_path',
+          filter: (q) => q.in('permit_id', deep).is('removed_at', null).neq('download_status', 'stored'),
+          order: [['permit_id', true], ['id', true]],
+        })
+      : [];
+    const reports = deep.length
+      ? await fetchAllRows('permit_reports', {
+          columns: 'id,permit_id,report_key,content_status,content_error',
+          filter: (q) => q.in('permit_id', deep).is('removed_at', null),
+          order: [['permit_id', true], ['id', true]],
+        })
+      : [];
+    const confirmed = await confirmViewerErrorReports(
+      reports
+        .filter((r) => r.content_status === 'failed' && /report rendered without an exported file/i.test(String(r.content_error ?? '')))
+        .map((r) => ({ permit_id: String(r.permit_id), report_key: String(r.report_key) })),
+    );
+    for (const p of permits) {
+      const id = String(p.id);
+      out.set(id, {
+        adapter_key: String(p.adapter_key ?? ''),
+        statusRaw: p.status_raw,
+        reviewCycle: p.review_cycle,
+        sections: sections.filter((r) => String(r.permit_id) === id),
+        documents: documents.filter((r) => String(r.permit_id) === id),
+        reports: reports.filter((r) => String(r.permit_id) === id && r.content_status !== 'captured'),
+        viewerErrorReportKeys: confirmed.get(id) ?? new Set<string>(),
+      });
+    }
+  }
+  return out;
 }
 
 /** Refresh every permit of a source. Coalesces with a queued or running job instead of starting another. */

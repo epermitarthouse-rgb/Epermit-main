@@ -4,7 +4,8 @@ import React, { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { PermitSyncCell, PermitSyncPanel, RefreshAllButton, RefreshPermitButton, SyncBatchBanner } from "./PermitSyncControls";
+import { PermitSyncCell, PermitSyncPanel, RefreshAllButton, RefreshPermitButton, SYNC_QUERY_KEY, SyncBatchBanner, warningSplitKeys } from "./PermitSyncControls";
+import type { PermitRefreshEvidence } from "@/lib/centralPermits";
 import { WorkerHealthPanel, workerHealth, workerLimitsLabel } from "@/components/admin/PermitSyncOperations";
 import type { PermitProgress, SyncJobSummary, SyncSourceOverview } from "@/lib/permitSync";
 
@@ -87,13 +88,43 @@ describe("Permit Queue refresh controls", () => {
     const html = render(createElement(SyncBatchBanner, { sources: [source({ active_job: job() })] }));
     assert.match(html, /Washington DC/);
     assert.match(html, /Refreshing permits/);
-    assert.match(html, /12 of 72 permits · 1 with outstanding items · 40 of 90 files/);
+    // DC sorts its warnings from stored rows, so the count waits for that check instead of showing the worker's.
+    assert.match(html, /12 of 72 permits · 40 of 90 files/);
+    assert.doesNotMatch(html, /outstanding items/);
     assert.match(html, /Now: B2500001/);
     assert.match(html, /Cancel refresh/);
     assert.doesNotMatch(html, /%/);
     const viewer = render(createElement(SyncBatchBanner, { sources: [source({ can_refresh: false, active_job: job() })] }));
     assert.doesNotMatch(viewer, /Cancel refresh/);
     assert.equal(render(createElement(SyncBatchBanner, { sources: [source()] })), "");
+  });
+
+  it("a portal without sorting rules keeps the worker's count of permits with outstanding items", () => {
+    const html = render(createElement(SyncBatchBanner, { sources: [source({ adapter_key: "other-portal", active_job: job() })] }));
+    assert.match(html, /12 of 72 permits · 1 with outstanding items · 40 of 90 files/);
+  });
+
+  it("the batch banner counts only permits with work left on our side as outstanding, and names the portal-limited ones apart", () => {
+    const j = job({ permits_with_warnings: 3 });
+    const row = (permit_id: string) => ({
+      portal_record_id: permit_id, permit_id, permit_number: permit_id, phase: "completed_with_warnings" as const,
+      files_total: 2, files_captured: 1, files_pending: 0, files_failed: 1, reports_total: 0, reports_captured: 0, reports_failed: 0,
+      error_code: null, message: "1 file failed and will be retried", started_at: null, finished_at: "2026-11-13T10:05:00Z", updated_at: null,
+    });
+    const evidence = (error: string | null, status = "failed"): PermitRefreshEvidence => ({
+      adapter_key: "pgc-eplan", sections: [], reports: [],
+      documents: [{ id: "d", download_status: status, download_permitted: true, capture_attempts: 1, download_error: error }],
+    });
+    const client = new QueryClient();
+    client.setQueryData(warningSplitKeys(j), { ...j, permits: [row("a"), row("b"), row("c")] });
+    client.setQueryData([...SYNC_QUERY_KEY, "job-evidence", j.id, ["a", "b", "c"]], new Map([
+      ["a", evidence("portal_document_not_rendered")],
+      ["b", evidence("portal_document_not_rendered")],
+      ["c", evidence("viewer postback refused")],
+    ]));
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null,
+      createElement(SyncBatchBanner, { sources: [source({ adapter_key: "pgc-eplan", jurisdiction: "Prince George's County ePlan", active_job: j })] }))));
+    assert.match(html, /12 of 72 permits · 1 with outstanding items · 2 with portal limitations · 40 of 90 files/);
   });
 
   it("the batch banner explains a back-off wait", () => {
@@ -129,6 +160,30 @@ describe("Permit Queue refresh controls", () => {
     assert.match(html, /7 of 10 files · 3 pending/);
     assert.match(html, /Last successful refresh: never/);
     assert.match(html, /3 files left for the next refresh/);
+  });
+
+  it("portal limitations read as information, never as outstanding items", () => {
+    const limited = progress({
+      phase: "completed_with_portal_limits", job_status: "completed_with_warnings", files_total: 10, files_captured: 7, files_pending: 0, files_failed: 0,
+      message: "Not available from the portal: 3 files the portal could not render or serve",
+    });
+    const panel = render(createElement(PermitSyncPanel, { progress: limited }));
+    assert.match(panel, /Portal refresh: Completed with portal limitations/);
+    assert.match(panel, /Not available from the portal: 3 files the portal could not render or serve/);
+    assert.doesNotMatch(panel, /outstanding/i);
+    const cell = render(createElement(PermitSyncCell, { progress: limited }));
+    assert.match(cell, /Completed with portal limitations/);
+    assert.doesNotMatch(cell, /outstanding/i);
+    assert.doesNotMatch(cell, /failed/);
+  });
+
+  it("outstanding items can carry a separate portal note", () => {
+    const html = render(createElement(PermitSyncPanel, {
+      progress: progress({ phase: "completed_with_warnings", message: "1 file is too large to capture", portal_note: "Not available from the portal: 2 files the portal could not render or serve" }),
+    }));
+    assert.match(html, /Completed with outstanding items/);
+    assert.match(html, /1 file is too large to capture/);
+    assert.match(html, /data-portal-note/);
   });
 });
 

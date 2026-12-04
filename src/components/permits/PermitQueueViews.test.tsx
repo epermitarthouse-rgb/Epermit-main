@@ -381,6 +381,68 @@ describe("Permit Queue detail", () => {
     assert.match(blocked, /Inaccessible \/ blocked/);
   });
 
+  describe("portal limitations are not shown as outstanding work", () => {
+    const base = (adapter_key: string, over: Partial<PermitDetail> = {}) =>
+      detail({ permit: { ...detail().permit, adapter_key, status_raw: "In Review" }, ...over });
+    const sections = (over: Record<string, Row>) =>
+      detail().sections.map((s) => (over[String(s.section)] ? { ...s, ...over[String(s.section)] } : s));
+    const BANNER = /Some tabs are not fully captured/;
+
+    it("PGC: files the county viewer cannot render are labelled on the row and counted apart, with no amber banner", () => {
+      const documents = [
+        { id: "d1", portal_file_id: "F1", portal_folder_id: "9", file_name: "A.pdf", download_permitted: true, download_status: "stored", storage_path: "p/a.pdf" },
+        { id: "d2", portal_file_id: "F2", portal_folder_id: "9", file_name: "B.pdf", download_permitted: true, download_status: "failed", capture_attempts: 1, download_error: "portal_changed: portal_document_not_rendered" },
+        { id: "d3", portal_file_id: "F3", portal_folder_id: "9", file_name: "C.pdf", download_permitted: false, download_status: "not_permitted", capture_attempts: 0 },
+      ];
+      const html = render(createElement(PermitQueueDetailView, { detail: base("pgc-eplan", { documents }), isAdmin: false, defaultTab: "files" }));
+      assert.match(html, /data-permit-content-pill="files"[^>]*>1 of 3 files stored · 1 pending · 1 unavailable on portal</);
+      assert.match(html, /could not be rendered by the Prince George(&#x27;|')s County portal/);
+      assert.match(html, /Not downloaded yet\. It stays queued for the next refresh\./);
+      assert.doesNotMatch(html, BANNER);
+      assert.match(html, /Some content is not available from the portal/);
+    });
+
+    it("DC: reviews captured with the portal's own count off is informational, and the tab says so", () => {
+      const d = base("dc-projectdox", { sections: sections({ reviews: { status: "partial", item_count: 12 } }) });
+      const html = render(createElement(PermitQueueDetailView, { detail: d, isAdmin: false, defaultTab: "reviews" }));
+      assert.doesNotMatch(html, BANNER);
+      assert.match(html, /Some content is not available from the portal/);
+      assert.match(html, /data-permit-portal-limit="reviews"[^>]*>Portal limitation</);
+    });
+
+    it("DC: a section that really failed to read still raises the amber banner", () => {
+      const d = base("dc-projectdox", { sections: sections({ reviews: { status: "failed", last_error: "timeout" } }) });
+      assert.match(render(createElement(PermitQueueDetailView, { detail: d, isAdmin: false })), BANNER);
+    });
+
+    it("Montgomery: a 404 on a view-only file and a missing workflow report read as the portal's limit", () => {
+      const documents = [{ id: "d1", portal_file_id: "F1", portal_folder_id: "9", file_name: "A.docx", download_permitted: false, download_status: "failed", capture_attempts: 1, download_error: "portal API answered 404 (RetrieveFile)" }];
+      const reports = [{ id: "r1", report_key: "14", name: "Plan Review", content_status: "failed", content_error: "report_needs_workflow: none" }];
+      const files = render(createElement(PermitQueueDetailView, { detail: base("montgomery-projectdox", { documents, reports }), isAdmin: false, defaultTab: "files" }));
+      assert.match(files, /The portal could not provide this file/);
+      assert.match(files, /data-permit-content-pill="files"[^>]*>0 of 1 files stored · 1 unavailable on portal</);
+      const reps = render(createElement(PermitQueueDetailView, { detail: base("montgomery-projectdox", { documents, reports }), isAdmin: false, defaultTab: "reports", reportsActions: { exports: {}, onOpenFile: () => undefined, renderDetails: () => null } }));
+      assert.match(reps, /Not available yet\. The portal lists this report without a workflow/);
+      assert.match(reps, /Not available on portal/);
+      assert.doesNotMatch(reps, /Capture failed/);
+    });
+
+    it("DC: a report is called a server error only when its stored text proves it", () => {
+      const reports = [{ id: "r1", report_key: "12", name: "Review Comments", content_status: "failed", content_error: "report rendered without an exported file" }];
+      const unconfirmed = render(createElement(PermitQueueDetailView, { detail: base("dc-projectdox", { reports }), isAdmin: false, defaultTab: "reports" }));
+      assert.match(unconfirmed, /Capture failed/);
+      const confirmed = render(createElement(PermitQueueDetailView, { detail: base("dc-projectdox", { reports }), isAdmin: false, defaultTab: "reports", viewerErrorReportKeys: new Set(["12"]) }));
+      assert.match(confirmed, /report viewer shows a server configuration error/);
+      assert.doesNotMatch(confirmed, /Capture failed/);
+    });
+
+    it("Arlington keeps its own record view and wording", () => {
+      const html = render(createElement(PermitQueueDetailView, { detail: base("arlington-accela"), isAdmin: false }));
+      assert.doesNotMatch(html, /Some content is not available from the portal/);
+      assert.doesNotMatch(html, /data-permit-portal-limit/);
+    });
+  });
+
   const matrix = () => createElement(PermitDownstreamMatrixView, {
     permitNumber: "D2500488",
     rows: [{

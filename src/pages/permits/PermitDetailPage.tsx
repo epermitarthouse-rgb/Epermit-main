@@ -15,8 +15,8 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/useAuth";
 import { useRequireAdmin } from "@/hooks/useRequireAdmin";
 import { useToast } from "@/hooks/use-toast";
-import { ARLINGTON_ADAPTER_KEY, arlingtonRefreshProgress } from "@/lib/arlingtonRefreshStatus";
 import {
+  confirmViewerErrorReports,
   createPermitObjectSignedUrl,
   currentRows,
   listReportContentVersions,
@@ -26,6 +26,7 @@ import {
 } from "@/lib/centralPermits";
 import { openStoredObject } from "@/lib/permitObjectOpen";
 import { PERMIT_QUEUE_PATH } from "@/lib/permitQueue";
+import { permitRefreshProgress, usesPortalLimitRules } from "@/lib/permitRefreshStatus";
 import { isPermitBusy } from "@/lib/permitSync";
 
 type Row = Record<string, unknown>;
@@ -116,6 +117,18 @@ export default function PermitDetailPage() {
     enabled: !!user && !!detail && reportContentIds.length > 0,
     staleTime: 60_000,
   });
+  // Failed reports whose stored text is the report server's own error page are a portal limitation, not our capture.
+  const viewerErrorCandidates = usesPortalLimitRules(detail?.permit.adapter_key)
+    ? currentRows(detail?.reports ?? [])
+        .filter((r) => r.content_status === "failed" && /report rendered without an exported file/i.test(str(r.content_error)))
+        .map((r) => ({ permit_id: permitId, report_key: str(r.report_key) }))
+    : [];
+  const viewerErrors = useQuery({
+    queryKey: ["central-permits", "report-viewer-errors", permitId, viewerErrorCandidates.map((c) => c.report_key).join(",")],
+    queryFn: async () => (await confirmViewerErrorReports(viewerErrorCandidates)).get(permitId) ?? new Set<string>(),
+    enabled: !!user && viewerErrorCandidates.length > 0,
+    staleTime: 60_000,
+  });
   const downstream = usePermitDownstreamMatrix(
     permitId,
     detail?.permit.jurisdiction,
@@ -161,13 +174,21 @@ export default function PermitDetailPage() {
       <LocalInspectionBanner />
       {hasSources ? (
         <PermitSyncPanel
-          progress={str(d.permit.adapter_key) === ARLINGTON_ADAPTER_KEY ? arlingtonRefreshProgress(permitProgress, d.sections) : permitProgress}
+          progress={permitRefreshProgress(d.permit.adapter_key, permitProgress, {
+            statusRaw: d.permit.status_raw,
+            reviewCycle: d.permit.review_cycle,
+            sections: d.sections,
+            documents: currentRows(d.documents).filter((doc) => doc.download_status !== "stored"),
+            reports: currentRows(d.reports).filter((r) => r.content_status !== "captured"),
+            viewerErrorReportKeys: viewerErrors.data,
+          })}
           action={canRefresh ? <RefreshPermitButton permitId={permitId} progress={permitProgress} size="default" /> : null}
         />
       ) : null}
       <PermitQueueDetailView
         detail={d}
         isAdmin={isAdmin}
+        viewerErrorReportKeys={viewerErrors.data}
         actions={<PermitJsonExportButton permitId={permitId} />}
         linksPanel={
           <PermitProjectLinksPanel

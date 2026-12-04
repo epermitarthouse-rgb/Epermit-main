@@ -17,6 +17,9 @@ import {
   PERMIT_QUEUE_TABS,
   buildFolderTree,
   documentCopyLabel,
+  documentCopyState,
+  filesContentPill,
+  reportsContentPill,
   documentViewState,
   filterQueueRows,
   groupFileVersions,
@@ -187,6 +190,39 @@ describe('files: viewer gating, versions and folder tree', () => {
     assert.equal(documentCopyLabel({ download_status: 'failed', download_permitted: true, download_error: 'portal_changed: publish_menu_not_opened' }), 'Not captured');
   });
 
+  it('a recorded failure is checked before the folder being view-only, and queued is not "not downloadable"', () => {
+    assert.equal(documentViewState({ download_status: 'failed', download_permitted: false }), 'not_captured');
+    assert.equal(documentCopyLabel({ download_status: 'failed', download_permitted: false, download_error: 'portal_changed: publish_menu_not_opened' }), 'Not captured');
+    // A view-only ProjectDox file never attempted is queued for the viewer capture.
+    const queued = { download_status: 'not_permitted', download_permitted: false, capture_attempts: 0 };
+    assert.equal(documentCopyState(queued, 'montgomery-projectdox'), 'queued');
+    assert.match(documentCopyLabel(queued, 'montgomery-projectdox'), /Not downloaded yet\. It stays queued/);
+    // Portals without rules (and callers that pass no portal) keep the generic wording.
+    assert.equal(documentCopyLabel(queued), 'Not downloadable on portal');
+    assert.equal(documentCopyLabel(queued, 'arlington-accela'), 'Not downloadable on portal');
+    // An attempted file is never "queued".
+    assert.equal(documentCopyState({ ...queued, capture_attempts: 2 }, 'montgomery-projectdox'), 'not_downloadable');
+  });
+
+  it('words a portal 404 and an oversize file for what they are', () => {
+    const e404 = { download_status: 'failed', download_permitted: false, capture_attempts: 1, download_error: 'portal API answered 404 (RetrieveFile)' };
+    assert.equal(documentCopyState(e404, 'montgomery-projectdox'), 'portal_unavailable');
+    assert.match(documentCopyLabel(e404, 'montgomery-projectdox'), /The portal could not provide this file/);
+    assert.equal(documentCopyState({ ...e404, download_permitted: true }, 'montgomery-projectdox'), 'not_captured');
+    assert.match(documentCopyLabel({ download_status: 'deferred_oversize', download_permitted: true }, 'dc-projectdox'), /Too large to capture/);
+  });
+
+  it('the Files pill counts portal-unavailable files apart and is not amber for them', () => {
+    const stored = { id: 's', download_status: 'stored', storage_path: 'a', download_permitted: true };
+    const notRendered = { id: 'n', download_status: 'failed', download_permitted: true, capture_attempts: 1, download_error: 'portal_document_not_rendered' };
+    const pending = { id: 'p', download_status: 'pending', download_permitted: true };
+    assert.deepEqual(filesContentPill([stored, notRendered, notRendered], 'pgc-eplan'), { label: '1 of 3 files stored · 2 unavailable on portal', tone: 'default' });
+    assert.deepEqual(filesContentPill([stored, notRendered, pending], 'pgc-eplan'), { label: '1 of 3 files stored · 1 pending · 1 unavailable on portal', tone: 'warn' });
+    // Without a portal's rules the same rows read as before: everything not stored is pending.
+    assert.deepEqual(filesContentPill([stored, notRendered, pending]), { label: '1 of 3 files stored · 2 pending', tone: 'warn' });
+    assert.equal(filesContentPill([stored], 'pgc-eplan')?.tone, 'good');
+  });
+
   it('groups versions of one file, newest first', () => {
     const groups = groupFileVersions([
       { id: '1', portal_folder_id: 'f', file_name: 'A-101.pdf', version: 1 },
@@ -244,6 +280,12 @@ describe('reports: content gating', () => {
     assert.equal(reportContentLabel({ content_status: 'failed', content_error: 'parameters_required' }), 'Needs extra parameters. Not imported.');
     assert.equal(reportContentLabel({ content_status: 'failed', content_error: 'viewer postback refused' }), 'Capture failed');
     assert.equal(reportContentLabel({ content_status: 'captured', latest_content_id: 'c1' }), 'Captured');
+    assert.match(reportContentLabel({ content_status: 'failed', content_error: 'report_needs_workflow: none' }), /Not available yet\. The portal lists this report without a workflow/);
+    const viewer = { report_key: '12', content_status: 'failed', content_error: 'report rendered without an exported file' };
+    assert.equal(reportContentLabel(viewer), 'Capture failed', 'unconfirmed: still our capture');
+    assert.match(reportContentLabel(viewer, new Set(['12'])), /Not available from the portal/);
+    assert.deepEqual(reportsContentPill([{ content_status: 'captured' }, viewer], 'dc-projectdox', new Set(['12'])), { label: '1 of 2 reports · 1 unavailable on portal', tone: 'default' });
+    assert.deepEqual(reportsContentPill([{ content_status: 'captured' }, viewer], 'dc-projectdox'), { label: '1 of 2 reports', tone: 'warn' });
   });
 
   it('turns structured rows (objects or arrays) into a table', () => {

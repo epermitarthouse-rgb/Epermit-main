@@ -15,12 +15,15 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
-import { cancelSyncJob, loadPermitProgress, loadSyncOverview, requestPermitRefresh, requestSourceRefresh } from "@/lib/centralPermits";
+import { cancelSyncJob, loadPermitProgress, loadRefreshEvidence, loadSyncJobProgress, loadSyncOverview, requestPermitRefresh, requestSourceRefresh } from "@/lib/centralPermits";
+import { ARLINGTON_ADAPTER_KEY } from "@/lib/arlingtonRefreshStatus";
+import { permitRefreshProgress, usesPortalLimitRules } from "@/lib/permitRefreshStatus";
 import {
   batchLine,
   isPermitBusy,
   jobStateLabel,
   jobTone,
+  MESSAGE_PERMIT_PHASES,
   permitCountsLine,
   phaseLabel,
   phaseTone,
@@ -31,7 +34,9 @@ import {
   sourceOpenJob,
   type PermitProgress,
   type RefreshResult,
+  type SyncJobSummary,
   type SyncSourceOverview,
+  type WarningSplit,
 } from "@/lib/permitSync";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -57,6 +62,77 @@ export function usePermitProgress(permitIds: string[], enabled = true) {
     enabled: enabled && ids.length > 0,
     refetchInterval: (q) => ([...(q.state.data?.values() ?? [])].some(isPermitBusy) ? 10000 : 60000),
   });
+}
+
+/** Portals whose finished-with-warnings message is re-sorted from stored rows (see permitRefreshStatus.ts). */
+const hasOutstandingRules = (adapterKey: string) => adapterKey === ARLINGTON_ADAPTER_KEY || usesPortalLimitRules(adapterKey);
+
+/**
+ * The progress to show for each row of the queue. A permit the worker finished "with warnings" is re-sorted by its
+ * portal's rules from the stored sections, files and reports of just the permits on screen: work our side still owes
+ * stays "outstanding", what the portal does not provide becomes a portal limitation.
+ */
+export function useEvaluatedProgress(
+  rows: Array<{ id: string; adapter_key: string }>,
+  progress: Map<string, PermitProgress> | undefined,
+  enabled = true,
+): (row: { id: string; adapter_key: string }) => PermitProgress | null {
+  const needing = rows.filter((r) => progress?.get(r.id)?.phase === "completed_with_warnings" && hasOutstandingRules(r.adapter_key));
+  const stamps = needing.map((r) => `${r.id}@${progress?.get(r.id)?.finished_at ?? ""}`).sort();
+  const evidence = useQuery({
+    queryKey: [...SYNC_QUERY_KEY, "evidence", stamps],
+    queryFn: () => loadRefreshEvidence(needing.map((r) => r.id)),
+    enabled: enabled && needing.length > 0,
+    staleTime: 30000,
+  });
+  return (row) => permitRefreshProgress(row.adapter_key, progress?.get(row.id), evidence.data?.get(row.id));
+}
+
+/**
+ * Counts for a running job's permits finished with warnings, sorted by the portal's rules. undefined: not applicable
+ * (or the check failed), so the worker's count is shown; 'pending': still being worked out.
+ */
+export function warningSplitKeys(job: Pick<SyncJobSummary, "id" | "permits_with_warnings">) {
+  return [...SYNC_QUERY_KEY, "job-progress", job.id, job.permits_with_warnings] as const;
+}
+
+export function useWarningSplit(job: SyncJobSummary, adapterKey: string): WarningSplit | "pending" | undefined {
+  const applies = job.permits_with_warnings > 0 && hasOutstandingRules(adapterKey);
+  const jobProgress = useQuery({
+    queryKey: warningSplitKeys(job),
+    queryFn: () => loadSyncJobProgress(job.id),
+    enabled: applies,
+    staleTime: 15000,
+  });
+  const warned = (jobProgress.data?.permits ?? []).filter((p) => p.phase === "completed_with_warnings" && !!p.permit_id);
+  const ids = warned.map((p) => p.permit_id as string).sort();
+  const evidence = useQuery({
+    queryKey: [...SYNC_QUERY_KEY, "job-evidence", job.id, ids],
+    queryFn: () => loadRefreshEvidence(ids),
+    enabled: applies && ids.length > 0,
+    staleTime: 30000,
+  });
+  if (!applies || jobProgress.isError || evidence.isError) return undefined;
+  if (!jobProgress.data) return "pending";
+  if (ids.length === 0) return { outstanding: job.permits_with_warnings, portalLimits: 0 };
+  if (!evidence.data) return "pending";
+  const split: WarningSplit = { outstanding: 0, portalLimits: 0 };
+  for (const p of warned) {
+    const shown = permitRefreshProgress(adapterKey, {
+      permit_id: p.permit_id as string, job_id: job.id, job_status: job.status, job_trigger: job.trigger, phase: p.phase,
+      files_total: p.files_total, files_captured: p.files_captured, files_pending: p.files_pending, files_failed: p.files_failed,
+      reports_total: p.reports_total, reports_captured: p.reports_captured, reports_failed: p.reports_failed,
+      error_code: p.error_code, message: p.message, started_at: p.started_at, finished_at: p.finished_at, updated_at: p.updated_at,
+      next_attempt_at: null, last_success_at: null,
+    }, evidence.data.get(p.permit_id as string));
+    if (shown?.phase === "completed_with_warnings") split.outstanding += 1;
+    else if (shown?.phase === "completed_with_portal_limits") split.portalLimits += 1;
+  }
+  return split;
+}
+
+function BatchLine({ job, adapterKey }: { job: SyncJobSummary; adapterKey: string }) {
+  return <p className="tabular-nums">{batchLine(job, useWarningSplit(job, adapterKey))}</p>;
 }
 
 function useRefreshToast() {
@@ -148,7 +224,7 @@ export function SyncBatchBanner({ sources }: { sources: SyncSourceOverview[] }) 
               <StatusPill tone={jobTone(job.status)}>{jobStateLabel(job)}</StatusPill>
               <span className="text-muted-foreground">{job.scope === "all" ? "All permits" : "Selected permits"} · {job.trigger === "scheduled" ? "scheduled" : "requested"} {formatTimestamp(job.created_at)}</span>
             </div>
-            <p className="tabular-nums">{batchLine(job)}</p>
+            <BatchLine job={job} adapterKey={s.adapter_key} />
             {job.status === "running" && job.current_permit_number ? <p className="text-muted-foreground">Now: {job.current_permit_number}</p> : null}
             {job.status === "retry_wait" ? <p className="text-muted-foreground">Next attempt {formatTimestamp(job.next_attempt_at)} (attempt {job.attempt_count} of {job.max_attempts} used)</p> : null}
             {s.queued_job && s.active_job ? <p className="text-muted-foreground">Another refresh is queued after this one ({s.queued_job.permits_total} permits).</p> : null}
@@ -182,8 +258,11 @@ export function PermitSyncCell({ progress }: { progress?: PermitProgress | null 
     <div className="space-y-0.5 text-xs">
       {progress.phase ? <StatusPill tone={phaseTone(progress.phase)}>{phaseLabel(progress.phase)}</StatusPill> : null}
       {counts ? <p className="tabular-nums text-muted-foreground">{counts}</p> : null}
-      {progress.message && (progress.phase === "completed_with_warnings" || progress.phase === "failed") ? (
+      {progress.message && progress.phase && MESSAGE_PERMIT_PHASES.has(progress.phase) ? (
         <p className="max-w-[260px] truncate text-muted-foreground" title={progress.message}>{progress.message}</p>
+      ) : null}
+      {progress.portal_note && progress.phase === "completed_with_warnings" ? (
+        <p className="max-w-[260px] truncate text-muted-foreground" title={progress.portal_note} data-portal-note>{progress.portal_note}</p>
       ) : null}
       {progress.last_success_at ? <p className="text-muted-foreground">Last refreshed {formatTimestamp(progress.last_success_at)}</p> : null}
     </div>
@@ -199,7 +278,8 @@ export function PermitSyncPanel({ progress, action }: { progress?: PermitProgres
       {counts ? <p className="tabular-nums">{counts}</p> : null}
       <p>Last successful refresh: {progress?.last_success_at ? formatTimestamp(progress.last_success_at) : "never"}</p>
       {progress?.phase === "retrying" && progress.next_attempt_at ? <p>Next attempt {formatTimestamp(progress.next_attempt_at)}</p> : null}
-      {progress?.message && (progress.phase === "failed" || progress.phase === "completed_with_warnings" || progress.phase === "completed") ? <p>{progress.message}</p> : null}
+      {progress?.message && (progress.phase === "failed" || progress.phase === "completed_with_warnings" || progress.phase === "completed_with_portal_limits" || progress.phase === "completed") ? <p>{progress.message}</p> : null}
+      {progress?.portal_note && progress.phase === "completed_with_warnings" ? <p data-portal-note>{progress.portal_note}</p> : null}
     </div>
   );
   return (

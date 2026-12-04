@@ -22,8 +22,10 @@ import {
   type ExtractionStatus,
   type PermitSection,
 } from "@/lib/permitSections";
+import { reportPortalLimit } from "@/lib/permitRefreshStatus";
 import {
   documentCopyLabel,
+  documentCopyState,
   reportContentLabel,
   reportParameterNames,
   buildFolderTree,
@@ -186,8 +188,9 @@ export function TasksSectionView({ tasks, state, grouped = false }: { tasks: Row
 
 // ---- Files ------------------------------------------------------------------
 
-export function FileViewAction({ doc, onView, busy }: { doc: Row; onView?: (doc: Row) => void; busy?: boolean }) {
-  const state = documentViewState(doc);
+/** `adapterKey` (the permit's portal) lets the copy column word a queued or portal-limited file correctly. */
+export function FileViewAction({ doc, onView, busy, adapterKey }: { doc: Row; onView?: (doc: Row) => void; busy?: boolean; adapterKey?: string }) {
+  const state = documentCopyState(doc, adapterKey);
   if (state === "viewable" && onView) {
     return (
       <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => onView(doc)} data-file-view>
@@ -195,14 +198,14 @@ export function FileViewAction({ doc, onView, busy }: { doc: Row; onView?: (doc:
       </Button>
     );
   }
-  return <span className="text-xs text-muted-foreground" data-file-state={state}>{documentCopyLabel(doc)}</span>;
+  return <span className="text-xs text-muted-foreground" data-file-state={state}>{documentCopyLabel(doc, adapterKey)}</span>;
 }
 
 function versionLabel(v: unknown): string {
   return str(v) ? `v${str(v)}` : "—";
 }
 
-function FileGroupRows({ group, onView, busyId }: { group: FileGroup; onView?: (doc: Row) => void; busyId?: string | null }) {
+function FileGroupRows({ group, onView, busyId, adapterKey }: { group: FileGroup; onView?: (doc: Row) => void; busyId?: string | null; adapterKey?: string }) {
   const d = group.latest;
   const earlier = group.versions.slice(1);
   return (
@@ -218,7 +221,7 @@ function FileGroupRows({ group, onView, busyId }: { group: FileGroup; onView?: (
                   <span>{versionLabel(v.version)}</span>
                   <span>{dash(v.file_status)}</span>
                   <span>{formatPortalDate(v.uploaded_at)}</span>
-                  <FileViewAction doc={v} onView={onView} busy={busyId === str(v.id)} />
+                  <FileViewAction doc={v} onView={onView} busy={busyId === str(v.id)} adapterKey={adapterKey} />
                 </li>
               ))}
             </ul>
@@ -231,13 +234,13 @@ function FileGroupRows({ group, onView, busyId }: { group: FileGroup; onView?: (
       <td className="py-2 pr-3">{dash(d.page_count)}</td>
       <td className="py-2 pr-3 whitespace-nowrap">{formatPortalDate(d.uploaded_at)}</td>
       <td className="py-2">
-        <FileViewAction doc={d} onView={onView} busy={busyId === str(d.id)} />
+        <FileViewAction doc={d} onView={onView} busy={busyId === str(d.id)} adapterKey={adapterKey} />
       </td>
     </tr>
   );
 }
 
-function FileTable({ files, onView, busyId }: { files: FileGroup[]; onView?: (doc: Row) => void; busyId?: string | null }) {
+function FileTable({ files, onView, busyId, adapterKey }: { files: FileGroup[]; onView?: (doc: Row) => void; busyId?: string | null; adapterKey?: string }) {
   if (!files.length) return null;
   return (
     <div className="overflow-x-auto">
@@ -254,7 +257,7 @@ function FileTable({ files, onView, busyId }: { files: FileGroup[]; onView?: (do
           </tr>
         </thead>
         <tbody>
-          {files.map((g) => <FileGroupRows key={g.key} group={g} onView={onView} busyId={busyId} />)}
+          {files.map((g) => <FileGroupRows key={g.key} group={g} onView={onView} busyId={busyId} adapterKey={adapterKey} />)}
         </tbody>
       </table>
     </div>
@@ -266,7 +269,7 @@ function viewOnlyFolderLabel(node: FolderNode): string {
   return `View-only on portal · ${stored} of ${listed} stored`;
 }
 
-function FolderTreeNode({ node, depth, onView, busyId }: { node: FolderNode; depth: number; onView?: (doc: Row) => void; busyId?: string | null }) {
+function FolderTreeNode({ node, depth, onView, busyId, adapterKey }: { node: FolderNode; depth: number; onView?: (doc: Row) => void; busyId?: string | null; adapterKey?: string }) {
   const f = node.folder;
   return (
     <details open={depth === 0 && node.totalFiles > 0 && node.totalFiles <= 25} className="rounded-md border border-border/50" data-folder={str(f.name)}>
@@ -279,8 +282,8 @@ function FolderTreeNode({ node, depth, onView, busyId }: { node: FolderNode; dep
         {f.download_permitted === false ? <StatusPill tone="default">{viewOnlyFolderLabel(node)}</StatusPill> : null}
       </summary>
       <div className="space-y-2 px-3 pb-3">
-        <FileTable files={node.files} onView={onView} busyId={busyId} />
-        {node.children.map((c) => <FolderTreeNode key={str(c.folder.id) || str(c.folder.portal_folder_id)} node={c} depth={depth + 1} onView={onView} busyId={busyId} />)}
+        <FileTable files={node.files} onView={onView} busyId={busyId} adapterKey={adapterKey} />
+        {node.children.map((c) => <FolderTreeNode key={str(c.folder.id) || str(c.folder.portal_folder_id)} node={c} depth={depth + 1} onView={onView} busyId={busyId} adapterKey={adapterKey} />)}
       </div>
     </details>
   );
@@ -292,6 +295,7 @@ export function FilesSectionView({
   state,
   onViewDocument,
   busyDocumentId,
+  adapterKey,
 }: {
   folders: Row[];
   documents: Row[];
@@ -299,6 +303,8 @@ export function FilesSectionView({
   snapshots?: Row[];
   onViewDocument?: (doc: Row) => void;
   busyDocumentId?: string | null;
+  /** The permit's portal adapter; omit for the generic file wording. */
+  adapterKey?: string;
 }) {
   const visibleDocs = currentRows(documents);
   const { roots, unfiled } = buildFolderTree(currentRows(folders), visibleDocs);
@@ -317,12 +323,12 @@ export function FilesSectionView({
       />
       {!roots.length && !unfiled.length ? <Muted>{noDataMessage(state, "files")}</Muted> : null}
       <div className="space-y-2">
-        {roots.map((n) => <FolderTreeNode key={str(n.folder.id) || str(n.folder.portal_folder_id)} node={n} depth={0} onView={onViewDocument} busyId={busyDocumentId} />)}
+        {roots.map((n) => <FolderTreeNode key={str(n.folder.id) || str(n.folder.portal_folder_id)} node={n} depth={0} onView={onViewDocument} busyId={busyDocumentId} adapterKey={adapterKey} />)}
       </div>
       {unfiled.length ? (
         <div className="space-y-2">
           <h4 className="text-sm font-medium">Files without a listed folder ({unfiled.length})</h4>
-          <FileTable files={unfiled} onView={onViewDocument} busyId={busyDocumentId} />
+          <FileTable files={unfiled} onView={onViewDocument} busyId={busyDocumentId} adapterKey={adapterKey} />
         </div>
       ) : null}
     </div>
@@ -566,15 +572,18 @@ export function ReportRowActions({
   actions,
   expanded,
   onToggleDetails,
+  viewerErrorReportKeys,
 }: {
   report: Row;
   actions: ReportsActions;
   expanded: boolean;
   onToggleDetails: () => void;
+  viewerErrorReportKeys?: ReadonlySet<string>;
 }) {
   const contentId = str(report.latest_content_id);
   const target = actions.exports && contentId ? reportExportTarget(actions.exports[contentId]) : null;
   const needsParameters = reportContentState(report) === "failed" && reportParameterNames(report.content_error) !== null;
+  const portalUnavailable = reportContentState(report) === "failed" && !needsParameters && reportPortalLimit(report, viewerErrorReportKeys) !== null;
   return (
     <div className="flex flex-wrap items-center gap-2">
       {target ? (
@@ -592,6 +601,8 @@ export function ReportRowActions({
         </Button>
       ) : needsParameters ? (
         <span className="text-xs text-muted-foreground" data-report-parameters>Not imported</span>
+      ) : portalUnavailable ? (
+        <span className="text-xs text-muted-foreground" data-report-portal-unavailable>Not available on portal</span>
       ) : !contentId || actions.exports ? (
         <span className="text-xs text-muted-foreground" data-report-no-file>No file stored</span>
       ) : actions.exportsError ? (
@@ -635,12 +646,15 @@ export function ReportsSectionView({
   state,
   actions,
   defaultExpandedKey = null,
+  viewerErrorReportKeys,
 }: {
   reports: Row[];
   state: Row | null;
   snapshots?: Row[];
   actions?: ReportsActions;
   defaultExpandedKey?: string | null;
+  /** report_keys whose stored rendering is the report server's own error page (confirmed from stored content). */
+  viewerErrorReportKeys?: ReadonlySet<string>;
 }) {
   const [expandedKey, setExpandedKey] = React.useState<string | null>(defaultExpandedKey);
   const visible = currentRows(reports);
@@ -677,11 +691,11 @@ export function ReportsSectionView({
                     <TableRow data-report-row={key}>
                       <TableCell className="align-top text-sm">{dash(r.name)}</TableCell>
                       <TableCell className="align-top text-sm">{dash(r.category)}</TableCell>
-                      <TableCell className="align-top text-sm"><span data-report-state={s}>{reportContentLabel(r)}</span></TableCell>
+                      <TableCell className="align-top text-sm"><span data-report-state={s}>{reportContentLabel(r, viewerErrorReportKeys)}</span></TableCell>
                       <TableCell className="align-top text-sm">{formatTimestamp(r.content_captured_at)}</TableCell>
                       <TableCell className="align-top text-sm">
                         {actions ? (
-                          <ReportRowActions report={r} actions={actions} expanded={open} onToggleDetails={() => setExpandedKey((cur) => (cur === key ? null : key))} />
+                          <ReportRowActions report={r} actions={actions} expanded={open} viewerErrorReportKeys={viewerErrorReportKeys} onToggleDetails={() => setExpandedKey((cur) => (cur === key ? null : key))} />
                         ) : null}
                       </TableCell>
                     </TableRow>

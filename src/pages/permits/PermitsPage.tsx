@@ -6,7 +6,7 @@ import { LocalInspectionBanner } from "@/components/permits/LocalInspectionBanne
 import { DcZipExportButton } from "@/components/permits/PermitExportButtons";
 import { PermitCommentsCell, usePermitCentralProcessing, usePermitCommentStates } from "@/components/permits/PermitQueueCommentsCell";
 import { PermitListTable } from "@/components/permits/PermitRepositoryViews";
-import { PermitSyncCell, RefreshAllButton, RefreshPermitButton, SyncBatchBanner, usePermitProgress, useSyncOverview } from "@/components/permits/PermitSyncControls";
+import { PermitSyncCell, RefreshAllButton, RefreshPermitButton, SyncBatchBanner, useEvaluatedProgress, usePermitProgress, useSyncOverview } from "@/components/permits/PermitSyncControls";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -70,6 +70,7 @@ export default function PermitsPage() {
 
   const canRefresh = syncSources.some((s) => s.can_refresh);
   const progress = usePermitProgress(view.rows.map((r) => r.id), !!user && syncSources.length > 0);
+  const shownProgress = useEvaluatedProgress(view.rows, progress.data, !!user && syncSources.length > 0);
   const comments = usePermitCommentStates(view.rows.filter((r) => (linkCounts.get(r.id) ?? 0) > 0).map((r) => r.id), !!user);
   const analysis = usePermitCentralProcessing(view.rows.map((r) => r.id), !!user);
 
@@ -159,7 +160,7 @@ export default function PermitsPage() {
             commentsCell={comments.ready ? (r) => <PermitCommentsCell rows={comments.byPermit.get(r.id)} central={analysis.byPermit.get(r.id)} /> : undefined}
             syncCell={syncSources.length ? (r) => (
               <div className="flex flex-col items-start gap-1.5">
-                <PermitSyncCell progress={progress.data?.get(r.id)} />
+                <PermitSyncCell progress={shownProgress(r)} />
                 {canRefresh ? <RefreshPermitButton permitId={r.id} progress={progress.data?.get(r.id)} /> : null}
               </div>
             ) : undefined}
