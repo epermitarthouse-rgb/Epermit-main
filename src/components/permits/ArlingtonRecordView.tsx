@@ -1,11 +1,27 @@
 import { useState, type ReactNode } from "react";
 import { FreshnessPill, HistoryView, formatTimestamp } from "@/components/permits/PermitRepositoryViews";
 import {
+  FileViewAction,
   FilesSectionView,
   PermitDiagnosticsView,
   ReviewsSectionView,
   type ReportsActions,
 } from "@/components/permits/PermitSectionViews";
+import {
+  arlingtonSections,
+  eplanFolderIds,
+  groupTitle,
+  infoGroups,
+  inspectionRows,
+  isEplanDoc,
+  isEplanFolder,
+  isPayment,
+  isProjectInfo,
+  isRelated,
+  relatedRecordRows,
+  type ArlingtonSection,
+  type ArlingtonSectionKey,
+} from "@/lib/arlingtonNavigation";
 import { currentRows, type PermitDetail } from "@/lib/centralPermits";
 import { snapshotsFor } from "@/lib/permitSections";
 import type { PermitQueueTab } from "@/lib/permitQueue";
@@ -14,24 +30,7 @@ type Row = Record<string, unknown>;
 
 const str = (v: unknown) => (v === null || v === undefined ? "" : String(v));
 
-type PanelId =
-  | "record_details"
-  | "processing_status"
-  | "related_records"
-  | "attachments"
-  | "inspections"
-  | "payments"
-  | "plan_review"
-  | "history"
-  | "diagnostics";
-
-const RECORD_INFO: Array<[PanelId, string]> = [
-  ["record_details", "Record Details"],
-  ["processing_status", "Processing Status"],
-  ["related_records", "Related Records"],
-  ["attachments", "Attachments"],
-  ["inspections", "Inspections"],
-];
+type PanelId = ArlingtonSectionKey | "history" | "diagnostics";
 
 function initialPanel(tab?: PermitQueueTab | "history" | "diagnostics"): PanelId {
   switch (tab) {
@@ -53,67 +52,62 @@ function headerOf(snapshots: Row[]): Row {
   return header && typeof header === "object" ? (header as Row) : {};
 }
 
-function infoGroups(snapshots: Row[]): Row[] {
-  const payload = snapshotsFor(snapshots, "info")[0]?.payload;
-  if (!payload || typeof payload !== "object") return [];
-  const groups = (payload as Row).groups;
-  return Array.isArray(groups) ? (groups as Row[]) : [];
-}
-
-function groupTitle(group: Row): string {
-  return str(group.title);
-}
-
-function isRelated(group: Row): boolean {
-  return /related records/i.test(groupTitle(group));
-}
-
-/** The capture sometimes stores the ePlan project-info form in a Related Records row. */
-function isProjectInfoDump(value: string): boolean {
-  return value.length > 160 || /projec\s*info|is the work in a residential|\bCNT_\d|\bqty_dflu/i.test(value);
-}
-
-function relatedConfirmedEmpty(groups: Row[]): boolean {
-  return groups.some((group) => isRelated(group) && group.confirmedEmpty === true);
-}
-
-function relatedRecordRows(group: Row): Row[] {
-  const rows = Array.isArray(group.rows) ? (group.rows as Row[]) : [];
-  return rows.filter((row) => {
-    const permitNumber = str(row.permitNumber).trim();
-    const recordType = str(row.recordType).trim();
-    const moduleName = str(row.module).trim();
-    const status = str(row.statusRaw).trim();
-    const date = str(row.dateRaw).trim();
-    if (!permitNumber || permitNumber.length > 40) return false;
-    return ![permitNumber, recordType, moduleName, status, date].some(isProjectInfoDump);
-  });
-}
-
-function isProjectInfo(group: Row): boolean {
-  return /project information/i.test(groupTitle(group));
-}
-
-function isPayment(group: Row): boolean {
-  return /payment|fee/i.test(groupTitle(group));
-}
-
 /** Accela prints dates as MM/DD/YYYY. A missing date is the portal's empty placeholder, not a real due date. */
 function accelaDate(value: unknown): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(str(value));
   return match ? `${match[2]}/${match[3]}/${match[1]}` : "";
 }
 
-function isEplanFolder(folder: Row): boolean {
-  return str(folder.portal_folder_id).startsWith("eplan") || /eplan/i.test(str(folder.name));
+/** Rows the portal no longer lists, shown as they were captured. */
+function asCaptured(rows: Row[]): Row[] {
+  return rows.map((row) => ({ ...row, removed_at: null }));
 }
 
-function eplanIds(folders: Row[]): Set<string> {
-  return new Set(folders.filter(isEplanFolder).map((folder) => str(folder.portal_folder_id)));
+const NOTICE_TONE: Record<ArlingtonSection["state"], string> = {
+  available: "border-sky-200 bg-sky-50 text-sky-900",
+  empty: "border-border bg-muted/40 text-muted-foreground",
+  unavailable: "border-slate-300 bg-slate-50 text-slate-700",
+  inaccessible: "border-amber-300 bg-amber-50 text-amber-900",
+  not_captured: "border-border bg-muted/40 text-muted-foreground",
+};
+
+const STATE_LABEL: Record<ArlingtonSection["state"], string> = {
+  available: "Captured",
+  empty: "Empty on portal",
+  unavailable: "Not offered by the portal",
+  inaccessible: "Did not open on the last sync",
+  not_captured: "Not captured",
+};
+
+/** Why a section shows no rows, or why its rows are from an earlier capture. Nothing for a section that was read. */
+function SectionNotice({ section }: { section: ArlingtonSection }) {
+  if (section.state === "available" || !section.reason) return null;
+  return (
+    <div className={`border px-3 py-2 text-sm ${NOTICE_TONE[section.state]}`} data-section-notice={section.state}>
+      <span className="font-semibold">{section.historical ? "Earlier capture" : STATE_LABEL[section.state]}.</span>{" "}
+      {section.reason}
+    </div>
+  );
 }
 
-function isEplanDoc(doc: Row, folders: Set<string>): boolean {
-  return folders.has(str(doc.portal_folder_id)) || str(doc.portal_file_id).startsWith("eplan");
+function EarlierFiles({ docs, open, onViewDocument, busyDocumentId }: { docs: Row[]; open: boolean; onViewDocument?: (doc: Row) => void; busyDocumentId?: string | null }) {
+  if (!docs.length) return null;
+  return (
+    <details open={open} className="border" data-earlier-files>
+      <summary className="cursor-pointer px-3 py-2 text-sm font-medium">Captured earlier, no longer listed by the portal ({docs.length})</summary>
+      <ul className="divide-y px-3 pb-2">
+        {docs.map((doc) => (
+          <li key={str(doc.id) || str(doc.portal_file_id)} className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-sm">
+            <span className="break-all">
+              {str(doc.file_name) || str(doc.portal_file_id)}
+              {str(doc.folder_name) ? <span className="ml-2 text-xs text-muted-foreground">{str(doc.folder_name)}</span> : null}
+            </span>
+            <FileViewAction doc={doc} onView={onViewDocument} busy={busyDocumentId === str(doc.id)} />
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
 }
 
 function stageMark(state: string): { mark: string; label: string } {
@@ -181,7 +175,13 @@ export function ArlingtonRecordView({
   reportsActions?: ReportsActions;
 }) {
   const p = d.permit;
-  const [panel, setPanel] = useState<PanelId>(panelProp ?? initialPanel(defaultTab));
+  const sections = arlingtonSections(d);
+  const nav = new Map(sections.map((s) => [s.key, s]));
+  const navOf = (key: ArlingtonSectionKey) => nav.get(key)!;
+  const requested = panelProp ?? initialPanel(defaultTab);
+  const [chosen, setPanel] = useState<PanelId>(requested);
+  // A section the portal does not offer for this record is never opened, even from a link.
+  const panel: PanelId = chosen === "history" || chosen === "diagnostics" || nav.get(chosen)?.shown ? chosen : "processing_status";
   const section = (name: string) => d.sections.find((row) => row.section === name) ?? null;
   const header = headerOf(d.snapshots);
   const groups = infoGroups(d.snapshots);
@@ -191,18 +191,30 @@ export function ArlingtonRecordView({
   const payments = groups.filter(isPayment);
   const workflows = currentRows(d.workflows);
   const tasks = currentRows(d.tasks);
-  const inspections = tasks.filter((task) => str(task.workflow_portal_id) === "Inspections");
+  const inspections = inspectionRows(d.tasks);
   const processing = tasks.filter((task) => str(task.workflow_portal_id) !== "Inspections");
   const stages = workflows.filter((row) => str(row.name) && str(row.name) !== "Inspections");
   const extraStages = [...new Set(processing.map((task) => str(task.workflow_portal_id)).filter(Boolean))]
     .filter((name) => !stages.some((row) => str(row.name) === name));
   const folders = currentRows(d.folders);
   const documents = currentRows(d.documents);
-  const eplanFolderIds = eplanIds(folders);
+  const eplanIds = eplanFolderIds(d.folders);
   const eplanFolders = folders.filter(isEplanFolder);
   const attachmentFolders = folders.filter((folder) => !isEplanFolder(folder));
-  const eplanDocs = documents.filter((doc) => isEplanDoc(doc, eplanFolderIds));
-  const attachmentDocs = documents.filter((doc) => !isEplanDoc(doc, eplanFolderIds));
+  const eplanDocs = documents.filter((doc) => isEplanDoc(doc, eplanIds));
+  const attachmentDocs = documents.filter((doc) => !isEplanDoc(doc, eplanIds));
+  const earlierDocs = d.documents.filter((doc) => doc.removed_at);
+  const earlierEplanDocs = asCaptured(earlierDocs.filter((doc) => isEplanDoc(doc, eplanIds)));
+  const earlierAttachmentDocs = asCaptured(earlierDocs.filter((doc) => !isEplanDoc(doc, eplanIds)));
+  const plan = navOf("plan_review");
+  const attachments = navOf("attachments");
+  // While Plan Review is not offered, the stored ePlan files keep the folders they were captured in.
+  const planFolders = plan.historical
+    ? asCaptured(d.folders.filter(isEplanFolder)).map((folder) => (str(folder.portal_folder_id) === "eplan" ? { ...folder, files_count: null } : folder))
+    : eplanFolders;
+  const recordInfoItems = sections.filter((s) => s.menu === "record_info" && s.shown);
+  const tabItems = sections.filter((s) => s.menu === "tab" && s.shown);
+  const navMark = (s: ArlingtonSection) => (s.historical ? " (earlier capture)" : s.state === "inaccessible" ? " (did not open)" : "");
   const recordType = str(p.title);
   const workLocation = str(p.address) || detailGroups.flatMap((group) => Array.isArray(group.fields) ? (group.fields as Row[]) : [])
     .find((field) => /work location|address/i.test(str(field.label)) && str(field.value))?.value as string || "";
@@ -226,22 +238,31 @@ export function ArlingtonRecordView({
 
       {analysisSummary}
 
-      <div className="flex flex-wrap items-center gap-1 border-b bg-card px-2 py-1" data-arlington-nav>
-        <details className="relative">
-          <summary className="cursor-pointer list-none px-3 py-1.5 text-sm font-medium">Record Info</summary>
-          <div className="absolute z-10 mt-1 min-w-44 border bg-card py-1 shadow-sm">
-            {RECORD_INFO.map(([id, label]) => (
-              <button key={id} type="button" className="block w-full px-3 py-1.5 text-left text-sm hover:bg-muted" onClick={() => setPanel(id)}>
-                {label}
-              </button>
-            ))}
-          </div>
-        </details>
-        <button type="button" className="px-3 py-1.5 text-sm" onClick={() => setPanel("payments")}>Payments</button>
-        <button type="button" className="px-3 py-1.5 text-sm" onClick={() => setPanel("plan_review")}>Plan Review</button>
-        <span className="mx-1 text-border">|</span>
-        <button type="button" className="px-2 py-1.5 text-xs text-muted-foreground" onClick={() => setPanel("history")}>History</button>
-        {isAdmin ? <button type="button" className="px-2 py-1.5 text-xs text-muted-foreground" onClick={() => setPanel("diagnostics")}>Diagnostics</button> : null}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card px-2 py-1">
+        <nav className="flex flex-wrap items-center gap-1" aria-label="Portal record sections" data-arlington-nav>
+          {recordInfoItems.length ? (
+            <details className="relative">
+              <summary className="cursor-pointer list-none px-3 py-1.5 text-sm font-medium">Record Info</summary>
+              <div className="absolute z-10 mt-1 min-w-44 border bg-card py-1 shadow-sm">
+                {recordInfoItems.map((s) => (
+                  <button key={s.key} type="button" className="block w-full px-3 py-1.5 text-left text-sm hover:bg-muted" data-portal-section={s.key} data-section-state={s.state} onClick={() => setPanel(s.key)}>
+                    {s.label}{navMark(s)}
+                  </button>
+                ))}
+              </div>
+            </details>
+          ) : null}
+          {tabItems.map((s) => (
+            <button key={s.key} type="button" className="px-3 py-1.5 text-sm" data-portal-section={s.key} data-section-state={s.state} onClick={() => setPanel(s.key)}>
+              {s.label}{navMark(s)}
+            </button>
+          ))}
+        </nav>
+        <div className="flex items-center gap-1 border-l pl-2" data-permitpilot-nav>
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">PermitPilot</span>
+          <button type="button" className="px-2 py-1.5 text-xs text-muted-foreground" onClick={() => setPanel("history")}>History</button>
+          {isAdmin ? <button type="button" className="px-2 py-1.5 text-xs text-muted-foreground" onClick={() => setPanel("diagnostics")}>Diagnostics</button> : null}
+        </div>
       </div>
 
       {panel === "record_details" ? (
@@ -263,7 +284,7 @@ export function ArlingtonRecordView({
                 )) : null}
               </div>
             ))}
-            {!detailGroups.length && !str(p.address) ? <p className="text-sm text-muted-foreground">No record details were captured.</p> : null}
+            {!detailGroups.length && !str(p.address) ? <SectionNotice section={navOf("record_details")} /> : null}
           </div>
         </section>
       ) : null}
@@ -306,7 +327,7 @@ export function ArlingtonRecordView({
                 </div>
               </details>
             ))}
-            {!stages.length && !extraStages.length ? <p className="px-3 py-3 text-sm text-muted-foreground">{section("workflows")?.status === "ok" && Number(section("workflows")?.item_count) === 0 ? "The portal listed no processing-status stages." : "Processing status was not captured."}</p> : null}
+            {!stages.length && !extraStages.length ? <div className="px-3 py-3"><SectionNotice section={navOf("processing_status")} /></div> : null}
           </div>
         </section>
       ) : null}
@@ -338,9 +359,7 @@ export function ArlingtonRecordView({
                   ))}
                 </tbody>
               </table>
-            ) : relatedConfirmedEmpty(groups)
-              ? <p className="text-sm text-muted-foreground">The portal listed no related records.</p>
-              : <p className="text-sm text-muted-foreground">Related records were not confirmed on this capture.</p>}
+            ) : <SectionNotice section={navOf("related_records")} />}
           </div>
         </section>
       ) : null}
@@ -348,8 +367,12 @@ export function ArlingtonRecordView({
       {panel === "attachments" ? (
         <section className="border bg-card">
           <Bar>Attachments</Bar>
-          <div className="px-3 py-3">
-            <FilesSectionView folders={attachmentFolders} documents={attachmentDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+          <div className="space-y-3 px-3 py-3">
+            <SectionNotice section={attachments} />
+            {attachmentDocs.length || attachments.state === "available" ? (
+              <FilesSectionView folders={attachmentFolders} documents={attachmentDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+            ) : null}
+            <EarlierFiles docs={earlierAttachmentDocs} open={!attachmentDocs.length} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
           </div>
         </section>
       ) : null}
@@ -364,7 +387,7 @@ export function ArlingtonRecordView({
                 {" "}{str(row.name)}
                 {accelaDate(row.started_at) ? ` on ${accelaDate(row.started_at)}` : ""}
               </p>
-            )) : <p className="text-sm text-muted-foreground">No inspections were captured.</p>}
+            )) : <SectionNotice section={navOf("inspections")} />}
           </div>
         </section>
       ) : null}
@@ -379,9 +402,7 @@ export function ArlingtonRecordView({
                   <Field key={str(field.label)} label={`${str(field.label)}:`} value={str(field.value)} />
                 )) : null}
               </div>
-            )) : (
-              <p>The portal Payments tab is a live fee page. This capture does not include a fee ledger, so no amounts are shown.</p>
-            )}
+            )) : <SectionNotice section={navOf("payments")} />}
           </div>
         </section>
       ) : null}
@@ -390,6 +411,7 @@ export function ArlingtonRecordView({
         <section className="space-y-4 border bg-card">
           <Bar>Plan Review</Bar>
           <div className="space-y-4 px-3 py-3">
+            <SectionNotice section={plan} />
             {projectInfo.map((group) => (
               <div key={groupTitle(group)} className="space-y-1">
                 <h3 className="text-sm font-semibold">{groupTitle(group)}</h3>
@@ -398,9 +420,16 @@ export function ArlingtonRecordView({
                 )) : null}
               </div>
             ))}
-            <FilesSectionView folders={eplanFolders} documents={eplanDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
-            <h3 className="text-sm font-semibold">Review Comments ({currentRows(d.comments).length})</h3>
-            <ReviewsSectionView comments={d.comments} responses={d.responses} state={section("reviews")} />
+            {eplanDocs.length || plan.state === "available" ? (
+              <FilesSectionView folders={planFolders} documents={eplanDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+            ) : null}
+            <EarlierFiles docs={earlierEplanDocs} open={!eplanDocs.length} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+            {d.comments.length || plan.state === "available" ? (
+              <>
+                <h3 className="text-sm font-semibold">Review Comments ({currentRows(d.comments).length})</h3>
+                <ReviewsSectionView comments={d.comments} responses={d.responses} state={section("reviews")} />
+              </>
+            ) : null}
           </div>
         </section>
       ) : null}

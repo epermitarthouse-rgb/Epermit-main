@@ -228,6 +228,139 @@ describe("Permit Queue detail", () => {
     assert.match(payments, /no amounts are shown/);
   });
 
+  describe("Arlington record navigation follows what the portal offers for each record", () => {
+    const base = detail();
+    const portalNav = (html: string) => (/data-arlington-nav[^>]*>([\s\S]*?)<\/nav>/.exec(html) ?? [])[1] ?? "";
+    const pilotNav = (html: string) => (/data-permitpilot-nav[^>]*>([\s\S]*?)<\/div>/.exec(html) ?? [])[1] ?? "";
+    const record = (over: Partial<PermitDetail> = {}): PermitDetail => detail({
+      permit: { ...base.permit, adapter_key: "arlington-accela", jurisdiction: "Arlington County", permit_number: "LDAP23-00156-RA1", status_raw: "Issued", portal_record_id: "25REC-00000-00QZ7|Building" },
+      sections: ["status", "info", "tasks", "workflows", "files"].map(ok).concat([{ section: "reviews", status: "partial", item_count: 0 }, { section: "reports", status: "absent" }]),
+      comments: [],
+      responses: [],
+      workflows: [{ id: "w1", name: "Plan Review", state: "Complete" }],
+      tasks: [{ id: "t1", name: "Approved", workflow_portal_id: "Plan Review", status: "Approved" }],
+      folders: [
+        { id: "r", portal_folder_id: "accela", name: "Record Info" },
+        { id: "a", portal_folder_id: "accela:attachments", name: "Attachments", parent_portal_folder_id: "accela", files_count: 1 },
+        { id: "e", portal_folder_id: "eplan", name: "ePlan Review", files_count: 0 },
+      ],
+      documents: [{ id: "d1", portal_file_id: "accela:receipt", portal_folder_id: "accela:attachments", file_name: "Receipt", download_permitted: true, download_status: "stored", storage_path: "p/files/receipt.pdf" }],
+      snapshots: [
+        { id: "s1", section: "status", source_kind: "html", captured_at: "2026-12-04T06:34:00Z", payload: { header: { statusRaw: "Issued", module: "Building" } } },
+        { id: "s2", section: "info", source_kind: "html", captured_at: "2026-12-04T06:34:00Z", payload: { groups: [{ title: "Record Details", fields: [{ label: "Work Location", value: "4834 LANGSTON BLVD" }] }] } },
+      ],
+      ...over,
+    });
+
+    it("hides Plan Review when the portal says the record does not use it, and never opens it from a link", () => {
+      const html = render(createElement(PermitQueueDetailView, { detail: record(), isAdmin: true, defaultTab: "reviews" }));
+      const nav = portalNav(html);
+      for (const label of ["Record Details", "Processing Status", "Related Records", "Attachments", "Inspections", "Payments"]) assert.match(nav, new RegExp(label));
+      assert.doesNotMatch(nav, /Plan Review/);
+      assert.doesNotMatch(html, /ePlan Review/);
+      assert.doesNotMatch(html, /Review Comments \(/);
+      assert.match(html, /<h2[^>]*>Processing Status<\/h2>/, "a Plan Review link falls back to Processing Status");
+      assert.doesNotMatch(nav, /History|Diagnostics/);
+      assert.match(pilotNav(html), /PermitPilot/);
+      assert.match(pilotNav(html), /History/);
+      assert.match(pilotNav(html), /Diagnostics/);
+      const attachments = render(createElement(ArlingtonRecordView, { detail: record(), isAdmin: false, panel: "attachments" }));
+      assert.match(attachments, /Receipt/);
+      assert.doesNotMatch(attachments, /ePlan Review/);
+    });
+
+    it("hides Plan Review without any evidence that the portal offers it", () => {
+      const none = record({ folders: [], documents: [] });
+      assert.doesNotMatch(portalNav(render(createElement(ArlingtonRecordView, { detail: none, isAdmin: false }))), /Plan Review/);
+      const bareRoot = record({ folders: [{ id: "e", portal_folder_id: "eplan", name: "ePlan Review", files_count: null }], documents: [] });
+      assert.doesNotMatch(portalNav(render(createElement(ArlingtonRecordView, { detail: bareRoot, isAdmin: false }))), /Plan Review/);
+    });
+
+    it("shows Plan Review as empty, without empty folders, when every ePlan store listed no files", () => {
+      const empty = record({
+        folders: [
+          { id: "e", portal_folder_id: "eplan", name: "ePlan Review", files_count: null },
+          { id: "p", portal_folder_id: "eplan:plans", name: "Plans & Documents", parent_portal_folder_id: "eplan", files_count: 0 },
+          { id: "m", portal_folder_id: "eplan:results", name: "Review Results & Mark-ups", parent_portal_folder_id: "eplan", files_count: 0 },
+        ],
+        documents: [],
+      });
+      const html = render(createElement(ArlingtonRecordView, { detail: empty, isAdmin: false, panel: "plan_review" }));
+      assert.match(portalNav(html), /Plan Review/);
+      assert.match(html, /data-section-notice="empty"/);
+      assert.match(html, /lists no documents or comments/);
+      assert.doesNotMatch(html, /Plans &amp; Documents/);
+      assert.doesNotMatch(html, /No file copies are stored yet/);
+    });
+
+    it("keeps earlier ePlan files when the portal no longer offers Plan Review", () => {
+      const earlier = record({
+        folders: [
+          { id: "e", portal_folder_id: "eplan", name: "ePlan Review", files_count: 0 },
+          { id: "p", portal_folder_id: "eplan:plans", name: "Plans & Documents", parent_portal_folder_id: "eplan", files_count: 1, removed_at: "2026-12-03T00:00:00Z" },
+        ],
+        documents: [
+          { id: "d1", portal_file_id: "eplan:1", portal_folder_id: "eplan:plans", file_name: "Site Plan.pdf", download_permitted: true, download_status: "stored", storage_path: "p/files/site.pdf" },
+          { id: "d2", portal_file_id: "eplan:2", portal_folder_id: "eplan:plans", folder_name: "Plans & Documents", file_name: "Old Sheet.pdf", download_permitted: true, download_status: "stored", storage_path: "p/files/old.pdf", removed_at: "2026-12-03T00:00:00Z" },
+        ],
+      });
+      const html = render(createElement(ArlingtonRecordView, { detail: earlier, isAdmin: false, panel: "plan_review" }));
+      assert.match(portalNav(html), /Plan Review \(earlier capture\)/);
+      assert.match(html, /data-section-notice="unavailable"/);
+      assert.match(html, /does not use Plan Review/);
+      assert.match(html, /Previously captured items are kept below/);
+      assert.match(html, /Plans &amp; Documents/);
+      assert.match(html, /Site Plan\.pdf/);
+      assert.match(html, /Captured earlier, no longer listed by the portal \(1\)/);
+      assert.match(html, /Old Sheet\.pdf/);
+      assert.doesNotMatch(html, /portal lists 0/);
+    });
+
+    it("marks Plan Review as not opening when the portal stopped offering its documents", () => {
+      const blocked = record({
+        folders: [{ id: "e", portal_folder_id: "eplan", name: "ePlan Review" }, { id: "p", portal_folder_id: "eplan:plans", name: "Plans & Documents", parent_portal_folder_id: "eplan" }],
+        documents: [
+          { id: "d1", portal_file_id: "eplan:1", portal_folder_id: "eplan:plans", file_name: "Stored.pdf", download_permitted: true, download_status: "stored", storage_path: "p/files/s.pdf" },
+          { id: "d2", portal_file_id: "eplan:2", portal_folder_id: "eplan:plans", file_name: "Pending.pdf", download_permitted: false, download_status: "not_permitted", download_error: "portal_section_unavailable: ePlan documents are not offered by the portal (unavailable)" },
+        ],
+      });
+      const html = render(createElement(ArlingtonRecordView, { detail: blocked, isAdmin: false, panel: "plan_review" }));
+      assert.match(portalNav(html), /Plan Review \(earlier capture\)/);
+      assert.match(html, /data-section-notice="inaccessible"/);
+      assert.match(html, /did not open on the portal during the last sync/);
+      assert.match(html, /Stored\.pdf/);
+      assert.match(html, /Pending\.pdf/);
+    });
+
+    it("shows a section only as the scraper recorded it, with empty, unavailable and inaccessible kept apart", () => {
+      const status = { id: "s9", section: "status", source_kind: "html", captured_at: "2026-12-05T00:00:00Z", payload: {
+        header: { statusRaw: "Issued" },
+        navigation: { version: 1, sections: {
+          attachments: { state: "empty" },
+          related_records: { state: "inaccessible" },
+          inspections: { state: "empty" },
+          plan_review: { state: "available" },
+          payments: { state: "unavailable" },
+        } },
+      } };
+      const offered = record({ folders: [], documents: [], snapshots: [...record().snapshots, status] });
+      const nav = portalNav(render(createElement(ArlingtonRecordView, { detail: offered, isAdmin: false })));
+      assert.match(nav, /Plan Review/);
+      assert.doesNotMatch(nav, /Payments/);
+      assert.match(nav, /Related Records \(did not open\)/);
+      const attachments = render(createElement(ArlingtonRecordView, { detail: offered, isAdmin: false, panel: "attachments" }));
+      assert.match(attachments, /data-section-notice="empty"/);
+      assert.match(attachments, /The portal listed no attachments/);
+      assert.doesNotMatch(attachments, /No file copies are stored yet/);
+      const related = render(createElement(ArlingtonRecordView, { detail: offered, isAdmin: false, panel: "related_records" }));
+      assert.match(related, /data-section-notice="inaccessible"/);
+      assert.doesNotMatch(related, /The portal listed no related records/);
+      assert.match(render(createElement(ArlingtonRecordView, { detail: offered, isAdmin: false, panel: "inspections" })), /The portal listed no inspections/);
+      const hidden = record({ snapshots: [...record().snapshots, { ...status, payload: { header: {}, navigation: { sections: { plan_review: { state: "unavailable" } } } } }] });
+      assert.doesNotMatch(portalNav(render(createElement(ArlingtonRecordView, { detail: hidden, isAdmin: false }))), /Plan Review/);
+    });
+  });
+
   it("Files and Reports pills count stored content; a failed read keeps the read status", () => {
     const doc = (id: string, over: Row = {}): Row => ({ id, portal_file_id: id, portal_folder_id: "9", file_name: `${id}.pdf`, download_permitted: true, download_status: "pending", ...over });
     const docs = [

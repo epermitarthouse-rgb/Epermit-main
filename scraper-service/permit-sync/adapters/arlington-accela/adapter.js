@@ -179,6 +179,7 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
       };
     }
     const part = data || {};
+    let relatedForNavigation = part.related;
 
     if (part.header && part.header.statusRaw) {
       sections.status = { status: "ok", sourceKind: "html", fields: n.statusFields({ ...part.header, module: part.module }), raw: { header: part.header } };
@@ -214,6 +215,7 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
         }
         const confirmedEmpty = part.related.confirmedEmpty === true && rows.length === 0;
         groups.push({ title: "Related Records", rows, confirmedEmpty });
+        relatedForNavigation = { ...part.related, rows, confirmedEmpty };
         if (part.related.read === false || (!confirmedEmpty && rows.length === 0 && part.related.confirmedEmpty !== true)) {
           infoStatus = "partial";
           infoErrors.push(part.related.error || (part.related.read === false ? "related records were not opened" : "related records were not confirmed"));
@@ -328,6 +330,10 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
     }
 
     sections.reports = { status: "absent", sourceKind: "html", confirmedEmpty: true };
+
+    // The Permit Queue record page reads its navigation from the status snapshot.
+    const navigation = sections.status.status === "ok" ? n.portalNavigation({ ...part, related: relatedForNavigation }) : null;
+    if (navigation) sections.status.raw.navigation = navigation;
     return { sections };
   }
 

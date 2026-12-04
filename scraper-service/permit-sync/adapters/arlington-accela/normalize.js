@@ -259,10 +259,72 @@ function fileItems(input) {
   return { folders, documents };
 }
 
+/**
+ * The record sections the portal offered on this read, for the record page navigation.
+ *   available     offered and read
+ *   empty         offered, and the portal said it lists nothing
+ *   unavailable   the portal does not offer it for this record
+ *   inaccessible  offered, but it did not open on this read
+ *   not_captured  this read does not say either way
+ * Returns null when the transport reported no navigation facts (nothing is recorded, nothing is assumed).
+ * @param {object} part transport readPermit result; part.related holds the rows kept for Related Records
+ */
+function portalNavigation(part) {
+  const p = part || {};
+  const portal = p.portal;
+  if (!portal || typeof portal !== "object") return null;
+  const sections = {};
+  const put = (key, state, extra) => { sections[key] = { state, ...(extra || {}) }; };
+
+  put("record_details", Array.isArray(p.info) && p.info.length ? "available" : "not_captured");
+
+  const workflow = p.workflow;
+  if (workflow && workflow.recognized && Array.isArray(workflow.stages)) {
+    put("processing_status", workflow.stages.length ? "available" : "empty", { count: workflow.stages.length });
+  } else {
+    put("processing_status", "inaccessible");
+  }
+
+  const related = p.related;
+  const relatedRows = related && Array.isArray(related.rows) ? related.rows.length : 0;
+  if (!related || related.read === false) put("related_records", "inaccessible");
+  else if (relatedRows) put("related_records", "available", { count: relatedRows });
+  else put("related_records", related.confirmedEmpty === true ? "empty" : "not_captured");
+
+  const attachments = portal.attachments;
+  if (attachments && typeof attachments === "object") {
+    if (attachments.opened !== true) put("attachments", "inaccessible");
+    else if (attachments.count > 0) put("attachments", "available", { count: attachments.count });
+    else put("attachments", attachments.confirmedEmpty === true ? "empty" : "not_captured");
+  }
+
+  const inspections = p.inspections;
+  const inspectionCount = inspections && Array.isArray(inspections.rows) ? inspections.rows.length : 0;
+  if (!inspections || inspections.read === false) put("inspections", "inaccessible");
+  else if (inspectionCount) put("inspections", "available", { count: inspectionCount });
+  else put("inspections", inspections.expected === 0 ? "empty" : "not_captured");
+
+  const payments = portal.payments;
+  if (payments && payments.offered === true) put("payments", "not_captured");
+  else if (payments && payments.offered === false) put("payments", "unavailable");
+
+  const plan = portal.planReview;
+  const planState = plan && typeof plan.state === "string" ? plan.state : null;
+  if (planState === "open") put("plan_review", "available", Number.isInteger(plan.documents) ? { count: plan.documents } : undefined);
+  else if (planState === "no_approved_sets") put("plan_review", "empty", { reason: "The portal Plan Review has no approved plan sets." });
+  else if (planState === "unused") put("plan_review", "unavailable", { reason: "The portal says this record does not use Plan Review." });
+  else if (planState === "missing") put("plan_review", "unavailable", { reason: "The record page shows no Plan Review tab." });
+  else if (planState === "gateway") put("plan_review", "inaccessible", { reason: "Plan Review timed out on the portal (gateway timeout)." });
+  else if (planState === "unavailable") put("plan_review", "inaccessible", { reason: "Plan Review could not complete the request on the portal." });
+
+  return { version: 1, sections };
+}
+
 module.exports = {
   ADAPTER_KEY,
   JURISDICTION,
   MODULES,
+  portalNavigation,
   mapStatus,
   portalRecordId,
   parsePortalRecordId,

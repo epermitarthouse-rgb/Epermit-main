@@ -427,6 +427,83 @@ test("discovery walks every page, and a failed section does not clear the sectio
   assert.deepEqual(failed.batch.sections.files.tables, {});
 });
 
+test("Arlington records the sections the portal offered on each read, apart from what was empty or did not open", () => {
+  assert.equal(norm.portalNavigation({ header: { statusRaw: "Issued" } }), null);
+  const read = (planReview, over = {}) => norm.portalNavigation({
+    info: [{ label: "Work Location", value: "4834 LANGSTON BLVD" }],
+    workflow: { recognized: true, stages: [{ name: "Plan Review" }] },
+    related: { read: true, rows: [], confirmedEmpty: true },
+    inspections: { read: true, rows: [], expected: null },
+    portal: { attachments: { opened: true, count: 3, confirmedEmpty: false }, payments: { offered: true }, planReview },
+    ...over,
+  }).sections;
+  const unused = read({ state: "unused", documents: 0 });
+  assert.equal(unused.plan_review.state, "unavailable");
+  assert.match(unused.plan_review.reason, /does not use Plan Review/);
+  assert.equal(unused.record_details.state, "available");
+  assert.equal(unused.processing_status.state, "available");
+  assert.equal(unused.related_records.state, "empty");
+  assert.equal(unused.attachments.state, "available");
+  assert.equal(unused.attachments.count, 3);
+  assert.equal(unused.inspections.state, "not_captured");
+  assert.equal(unused.payments.state, "not_captured");
+  assert.equal(read({ state: "missing" }).plan_review.state, "unavailable");
+  assert.equal(read({ state: "open", documents: 12 }).plan_review.state, "available");
+  assert.equal(read({ state: "open", documents: 12 }).plan_review.count, 12);
+  assert.equal(read({ state: "gateway" }).plan_review.state, "inaccessible");
+  assert.equal(read({ state: "unavailable" }).plan_review.state, "inaccessible");
+  assert.equal(read({ state: "no_approved_sets" }).plan_review.state, "empty");
+  const closed = read({ state: "open", documents: 0 }, {
+    related: { read: false, rows: [], confirmedEmpty: false },
+    inspections: { read: true, rows: [], expected: 0 },
+    workflow: { recognized: false, stages: [] },
+    portal: { attachments: { opened: false, count: 0 }, payments: { offered: null }, planReview: { state: "open", documents: 0 } },
+  });
+  assert.equal(closed.related_records.state, "inaccessible");
+  assert.equal(closed.inspections.state, "empty");
+  assert.equal(closed.processing_status.state, "inaccessible");
+  assert.equal(closed.attachments.state, "inaccessible");
+  assert.equal(closed.payments, undefined, "a Payments tab that was not seen is not called unavailable");
+  const none = read({ state: "open" }, { portal: { attachments: { opened: true, count: 0, confirmedEmpty: true }, planReview: { state: "open" } } });
+  assert.equal(none.attachments.state, "empty");
+  assert.equal(none.related_records.state, "empty");
+});
+
+test("Arlington stores the record navigation with the header snapshot, from the related rows it keeps", async () => {
+  const transport = {
+    async readPermit() {
+      return {
+        header: { statusRaw: "Issued", expirationRaw: "12/10/2025", permitNumber: "LDAP23-00156-RA1" },
+        info: [{ label: "Work Location", value: "4834 LANGSTON BLVD, ARLINGTON, VA 22207" }],
+        workflow: { recognized: true, expanded: true, stages: [{ name: "Plan Review", complete: true, children: [] }] },
+        related: { read: true, rows: [{ permitNumber: "LDAP23-00156-RA1", recordType: "LDA - Revision to Approved" }], confirmedEmpty: false },
+        inspections: { read: true, rows: [], expected: null },
+        reviews: { present: false, rows: [] },
+        files: { read: true, complete: true, folders: [{ key: "eplan", name: "ePlan Review", parent: null, filesCount: 0 }], documents: [] },
+        portal: { attachments: { opened: true, count: 0, confirmedEmpty: true }, payments: { offered: true }, planReview: { state: "unused", documents: 0 } },
+      };
+    },
+  };
+  const adapter = createArlingtonAdapter({ transport });
+  const { sections } = await adapter.fetchPermit({ portal_record_id: "25REC-00000-00QZ7|Building", permit_number: "LDAP23-00156-RA1" });
+  const nav = sections.status.raw.navigation;
+  assert.equal(nav.version, 1);
+  assert.equal(nav.sections.plan_review.state, "unavailable");
+  assert.equal(nav.sections.related_records.state, "not_captured", "the record's own row is not a related record");
+  assert.equal(nav.sections.attachments.state, "empty");
+  assert.deepEqual(Object.keys(sections)[0], "status");
+  const { batch } = buildBatch({ adapterKey: "arlington-accela", portalRecordId: "25REC-00000-00QZ7|Building", sections });
+  const snap = batch.snapshots.find((s) => s.section === "status");
+  assert.equal(snap.payload.navigation.sections.plan_review.state, "unavailable");
+  assert.equal(snap.payload.header.statusRaw, "Issued");
+
+  const legacy = createArlingtonAdapter({ transport: { async readPermit() { const part = await transport.readPermit(); delete part.portal; return part; } } });
+  const old = await legacy.fetchPermit({ portal_record_id: "25REC-00000-00QZ7|Building" });
+  assert.deepEqual(Object.keys(old.sections.status.raw), ["header"]);
+  const failed = createArlingtonAdapter({ transport: { async readPermit() { const part = await transport.readPermit(); part.header = {}; return part; } } });
+  assert.equal((await failed.fetchPermit({ portal_record_id: "25REC-00000-00QZ7|Building" })).sections.status.status, "failed");
+});
+
 /** The batch the worker hands to afterPermit: this sync's own file list. */
 function listingBatch(ids, status = "ok") {
   return { sections: { files: { status, tables: { permit_documents: ids.map((key) => ({ key, hash: "h", fields: {} })) } } } };

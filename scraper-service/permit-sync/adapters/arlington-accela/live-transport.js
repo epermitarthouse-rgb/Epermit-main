@@ -838,6 +838,10 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       header = parseRecordHeader(html);
     }
     const info = parseInfoFields(html);
+    // Read only: the Payments tab is a live fee page and is never opened.
+    const paymentsOffered = await page.evaluate(() => [...document.querySelectorAll("a, button")].some((el) => (
+      (el.textContent || "").replace(/\s+/g, " ").trim() === "Payments" && el.offsetParent !== null
+    ))).catch(() => null);
     await expandRecordInfo();
     await clickNamed("Processing Status");
     let expanded = await expandWorkflow();
@@ -926,6 +930,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     const folders = [];
     let complete = true;
     let error = null;
+    let attachmentFacts = { opened: false, count: 0, confirmedEmpty: false };
     await expandRecordInfo();
     let attachmentsOpen = await clickNamed("Attachments");
     if (!attachmentsOpen) {
@@ -971,6 +976,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         complete = false;
         error = "attachment pages were not all read";
       }
+      attachmentFacts = { opened: true, count: rows.length, confirmedEmpty: rows.length === 0 && (attachmentEmpty || total === 0) };
       folders.push({ key: "accela", name: "Record Info", parent: null, filesCount: null, downloadable: null });
       folders.push({ key: "accela:attachments", name: "Attachments", parent: "accela", filesCount: rows.length, downloadable: true });
       for (const row of rows) {
@@ -1132,6 +1138,11 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       module: (parsePortalRecordId(record.portal_record_id) || {}).module || null,
       header, info, workflow, reviews, related, inspections, projectInfo,
       files: { read: true, complete, documents, folders, expectedDocuments: complete ? documents.length : null, error },
+      portal: {
+        attachments: attachmentFacts,
+        payments: { offered: paymentsOffered === true ? true : null },
+        planReview: { state: eplan.state, documents: documents.filter((doc) => String(doc.portalFileId).startsWith("eplan")).length },
+      },
     };
   }
 
