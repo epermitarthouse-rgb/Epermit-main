@@ -70,6 +70,23 @@ test("end to end: 28 permits ingested through the guard; second run produces no 
   assert.equal(r2.metrics.snapshots_inserted, 0);
 });
 
+test("Arlington-only discovery metrics: a non-Arlington adapter keeps its original metrics and discovery_incomplete event", async () => {
+  const { h, rpc, enqueue } = await setup();
+  await enqueue();
+  // Even an adapter that reports the Arlington-only fields must not get the Arlington metrics or event shape.
+  const claimsArlington = (adapter) => ({ ...adapter, async discover() {
+    const d = await adapter.discover();
+    return { ...d, complete: false, fallback: true, reused: true, reasons: ["x"] };
+  } });
+  const r = await runOnce({ rpc, openAdapter: opener(createDcFixtureTransport(), claimsArlington), workerId: "w1" });
+  assert.equal(r.metrics.discovery_complete, false);
+  assert.equal(r.metrics.discovery_source, undefined);
+  assert.equal(r.metrics.discovery_reasons, undefined);
+  const events = (await h.db.query(`SELECT code, data FROM permit_sync_events WHERE code IN ('discovery_fallback', 'discovery_incomplete')`)).rows;
+  assert.deepEqual(events.map((e) => e.code), ["discovery_incomplete"]);
+  assert.equal(Object.prototype.hasOwnProperty.call(events[0].data || {}, "reasons"), false);
+});
+
 test("crash mid-run: a new worker resumes from the checkpoint without duplicates", async () => {
   const { h, rpc, enqueue, jobRow } = await setup();
   await enqueue();
