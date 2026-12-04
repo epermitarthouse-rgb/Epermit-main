@@ -97,9 +97,20 @@ function safeName(name) {
   return (base || "file").slice(0, 120);
 }
 
+/** Storage decodes %XX in an upload path, so the recorded path must not carry escapes or it misses the object. */
+function safeFileId(fileId) {
+  let id = String(fileId);
+  try {
+    id = decodeURIComponent(id);
+  } catch {
+    /* keep the raw id */
+  }
+  return id.replace(/[^A-Za-z0-9._:-]+/g, "_");
+}
+
 function documentPath(permitId, fileId, fileName) {
   if (!permitId || !fileId) throw new Error("documentPath needs permit id and file id");
-  return `${permitId}/files/${fileId}_${safeName(fileName)}`;
+  return `${permitId}/files/${safeFileId(fileId)}_${safeName(fileName)}`;
 }
 
 function reportPath(permitId, reportKey, sha, kind) {

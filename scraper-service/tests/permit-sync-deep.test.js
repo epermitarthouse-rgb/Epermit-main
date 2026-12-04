@@ -356,6 +356,11 @@ test("private paths follow D-058 and report content is versioned by text and row
   const pid = "11111111-1111-4111-8111-111111111111";
   assert.equal(policy.documentPath(pid, "700101", "A 101 (rev).pdf"), `${pid}/files/700101_A_101_rev_.pdf`);
   assert.equal(policy.documentPath(pid, "1", "../../etc/passwd"), `${pid}/files/1_etc_passwd`);
+  assert.equal(policy.documentPath(pid, "eplan:2756748", "A.3 Interior"), `${pid}/files/eplan:2756748_A.3_Interior`);
+  assert.equal(
+    policy.documentPath(pid, "accela:attachmentList%24gdvAttachmentList%24ctl02%24lnkFileName", "Letter"),
+    `${pid}/files/accela:attachmentList_gdvAttachmentList_ctl02_lnkFileName_Letter`,
+  );
   assert.equal(policy.reportPath(pid, "123", "a".repeat(64), "excel"), `${pid}/reports/123/${"a".repeat(64)}.xlsx`);
   assert.throws(() => policy.reportPath(pid, "123", "nothex", "pdf"));
   // 6b: the manual scraper's entry field is structuredRows (register-execution-routes pdfEntry.structuredRows).
