@@ -3,6 +3,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const { describe, before, after } = test;
+const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 
 const { accelaDate, eplanGridDate } = require("../permit-sync/adapters/arlington-accela/dates");
@@ -12,7 +14,7 @@ const parse = require("../permit-sync/adapters/arlington-accela/parse");
 const norm = require("../permit-sync/adapters/arlington-accela/normalize");
 const { createArlingtonAdapter } = require("../permit-sync/adapters/arlington-accela/adapter");
 const { createArlingtonFileCapture } = require("../permit-sync/adapters/arlington-accela/capture");
-const { createArlingtonLiveTransport } = require("../permit-sync/adapters/arlington-accela/live-transport");
+const { createArlingtonLiveTransport, expandProcessingStages } = require("../permit-sync/adapters/arlington-accela/live-transport");
 const { classifyPortalBody, attachmentFileUrl, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, linkIsActionable, browserActionable } = require("../permit-sync/adapters/arlington-accela/content");
 const { buildBatch } = require("../permit-sync/core/ingest");
 const { keyedItem } = require("../permit-sync/core/canonical");
@@ -1601,10 +1603,88 @@ test("a rate-limited Arlington run records its cooldown, and a new job of the ac
 
 test("processing status checks the stage link it clicked, not the next link still named Expand", () => {
   const transport = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
-  const body = transport.slice(transport.indexOf("async function expandWorkflow()"), transport.indexOf("async function cookieHeader("));
-  assert.match(body, /const link = await target\.elementHandle\(\)/);
-  assert.equal(/target\.(click|evaluate)\(/.test(body.slice(body.indexOf("const link ="))), false);
-  assert.match(body, /opened = await link\.evaluate\(stageIsOpen\)\.catch\(\(\) => false\)/);
+  const body = transport.slice(transport.indexOf("async function expandProcessingStages("), transport.indexOf("async function createArlingtonLiveTransport("));
+  assert.match(body, /attempted\.has\(entry\.name\)/);
+  assert.equal(/target\.(click|evaluate)\(/.test(body), false);
+});
+
+/**
+ * A Processing Status table whose table is rebuilt from scratch after each Expand click, as the portal's
+ * postback does. The clicked link element is then detached, and only the stage name finds the stage again.
+ * `stuck` names stages that never open.
+ */
+function processingStatusHtml() {
+  return `<!doctype html><body>
+    <div>More Details <a href="#" id="more">Expand</a></div>
+    <div id="ps"></div>
+    <script>
+      window.opened = new Set();
+      window.clicks = [];
+      window.stuck = new Set();
+      const names = ["Application Submittal", "Completeness Check", "Plan Review", "Final Review", "Issuance"];
+      function render() {
+        document.getElementById("ps").innerHTML = "<table>" + names.map((n) => {
+          const open = window.opened.has(n);
+          return "<tbody><tr><td><a href='#' data-stage='" + n + "'>" + (open ? "Collapse" : "Expand") + "</a></td><td>" + n + "</td></tr>"
+            + (open && n === "Application Submittal" ? "<tr><td colspan='2'>Due on 12/31/9999, assigned to OnBase Plan Review Marked as In Progress</td></tr>" : "")
+            + "</tbody>";
+        }).join("") + "</table>";
+      }
+      document.addEventListener("click", (event) => {
+        const a = event.target.closest("a[data-stage]");
+        if (!a) { window.clicks.push("other"); return; }
+        event.preventDefault();
+        const stage = a.getAttribute("data-stage");
+        window.clicks.push(stage);
+        if (window.stuck.has(stage) || a.textContent.trim() !== "Expand") return;
+        window.opened.add(stage);
+        setTimeout(render, 60);
+      });
+      render();
+    </script></body>`;
+}
+
+describe("Processing Status stage expansion (Chromium)", () => {
+  let browser;
+  before(async () => { browser = await chromium.launch().catch(() => null); });
+  after(async () => { if (browser) await browser.close(); });
+
+  test("each stage is found again by name after the table reloads, so the section is read as fully expanded", async (t) => {
+    if (!browser) return t.skip("Chromium is not installed");
+    const page = await browser.newPage();
+    await page.setContent(processingStatusHtml());
+    const expanded = await expandProcessingStages(page);
+    const clicks = await page.evaluate(() => window.clicks);
+    const labels = await page.evaluate(() => [...document.querySelectorAll("a[data-stage]")].map((a) => a.textContent.trim()));
+    await page.close();
+    assert.equal(expanded, true);
+    assert.deepEqual(clicks, ["Application Submittal", "Completeness Check", "Plan Review", "Final Review", "Issuance"], "each stage is clicked once and nothing outside Processing Status");
+    assert.deepEqual(labels, ["Collapse", "Collapse", "Collapse", "Collapse", "Collapse"]);
+  });
+
+  test("a stage that really does not open is skipped, the others still open, and the section stays partial", async (t) => {
+    if (!browser) return t.skip("Chromium is not installed");
+    const page = await browser.newPage();
+    await page.setContent(processingStatusHtml());
+    await page.evaluate(() => window.stuck.add("Plan Review"));
+    const expanded = await expandProcessingStages(page);
+    const opened = await page.evaluate(() => [...window.opened]);
+    await page.close();
+    assert.equal(expanded, false);
+    assert.deepEqual(opened, ["Application Submittal", "Completeness Check", "Final Review", "Issuance"]);
+  });
+
+  test("stages that already read Collapse are not clicked again", async (t) => {
+    if (!browser) return t.skip("Chromium is not installed");
+    const page = await browser.newPage();
+    await page.setContent(processingStatusHtml());
+    await page.evaluate(() => { window.opened.add("Application Submittal"); render(); });
+    const expanded = await expandProcessingStages(page);
+    const clicks = await page.evaluate(() => window.clicks);
+    await page.close();
+    assert.equal(expanded, true);
+    assert.equal(clicks.includes("Application Submittal"), false);
+  });
 });
 
 /** A Playwright page stand-in for the record-opening path: the direct cap URL does not show the record. */

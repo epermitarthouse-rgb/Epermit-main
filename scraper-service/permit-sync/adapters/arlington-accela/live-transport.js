@@ -68,6 +68,116 @@ function readMs(env, name, fallback) {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
+/**
+ * Finds the Processing Status stage links in the live page. Runs inside the browser.
+ * mode "list": one entry per visible Expand or Collapse link of a stage: { name, label, open }.
+ * mode "link": the Expand link of the stage called `name`, or null.
+ * A stage is found by its name every time because the portal may reload the table after a click,
+ * and an open stage's link reads "Collapse", so neither a held element nor the link name "Expand" is a safe handle.
+ */
+function probeProcessingStages({ mode, name }) {
+  const flat = (text) => (text || "").replace(/\s+/g, " ").trim();
+  const stageNames = (text) => {
+    const found = [];
+    if (/Application Submittal/.test(text)) found.push("Application Submittal");
+    if (/Completeness Check/.test(text)) found.push("Completeness Check");
+    if (/Plan Review/.test(text.replace(/Final Review/g, " "))) found.push("Plan Review");
+    if (/Final Review/.test(text)) found.push("Final Review");
+    if (/Issuance/.test(text)) found.push("Issuance");
+    if (/\bInspection\b/.test(text.replace(/Inspections/g, " "))) found.push("Inspection");
+    return found;
+  };
+  const stageNamePattern = /Application Submittal|Completeness Check|Plan Review|Final Review|Issuance|Inspection/;
+  const reject = /More Details|Record Info|Payments|Create Amendment|Request Extension|Schedule or Request/;
+  const out = [];
+  for (const el of document.querySelectorAll("a")) {
+    const label = flat(el.textContent) || flat(el.getAttribute("aria-label")) || flat(el.getAttribute("title"));
+    if (label !== "Expand" && label !== "Collapse") continue;
+    if (el.offsetParent === null) continue;
+    let inWorkflow = false;
+    let node = el;
+    for (let depth = 0; node && depth < 8 && !inWorkflow; depth += 1, node = node.parentElement) {
+      const nearby = [...(node.parentElement ? node.parentElement.children : [])]
+        .map((child) => flat(child.innerText))
+        .filter((text) => text && text.length < 80)
+        .join(" | ");
+      if (stageNamePattern.test(nearby) && !reject.test(nearby)) inWorkflow = true;
+    }
+    if (!inWorkflow) continue;
+    let block = null;
+    let stage = null;
+    node = el;
+    for (let depth = 0; node && depth < 10; depth += 1, node = node.parentElement) {
+      const names = stageNames(flat(node.innerText));
+      if (names.length === 1) { block = node; stage = names[0]; }
+      if (names.length > 1) break;
+    }
+    if (!block || !stage) continue;
+    if (mode === "link") {
+      if (stage === name && label === "Expand") return el;
+      continue;
+    }
+    out.push({ name: stage, label, open: label === "Collapse" || /Due on|Marked as/.test(flat(block.innerText)) });
+  }
+  return mode === "link" ? null : out;
+}
+
+/**
+ * Opens each Processing Status stage once. Returns true only when every stage that offers an Expand link opened.
+ * After a click the stage is looked up again by its name in the current table, because the portal reloads the
+ * table and a handle to the clicked link is then detached and would never read "Collapse".
+ * A stage that does not open is skipped so the rest still open, and the result is false so the section stays partial.
+ */
+async function expandProcessingStages(page, { paced = (action) => action() } = {}) {
+  const attempted = new Set();
+  let skipped = false;
+  const stageState = async (name) => {
+    const list = await page.evaluate(probeProcessingStages, { mode: "list" }).catch(() => []);
+    const mine = (list || []).filter((entry) => entry.name === name);
+    return { found: mine.length > 0, open: mine.some((entry) => entry.open) };
+  };
+  const clickStage = async (name, { patient }) => {
+    const handle = await page.evaluateHandle(probeProcessingStages, { mode: "link", name }).catch(() => null);
+    const link = handle && handle.asElement ? handle.asElement() : null;
+    if (!link) {
+      if (handle) await handle.dispose().catch(() => {});
+      return false;
+    }
+    if (patient) {
+      await paced(() => link.click({ timeout: 5000 })).catch(async () => {
+        await link.evaluate((el) => el.click()).catch(() => null);
+      });
+    } else {
+      await link.evaluate((el) => el.click()).catch(() => null);
+    }
+    await link.dispose().catch(() => {});
+    return true;
+  };
+  for (let i = 0; i < 80; i += 1) {
+    const list = await page.evaluate(probeProcessingStages, { mode: "list" }).catch(() => []);
+    const next = (list || []).find((entry) => entry.label === "Expand" && !entry.open && !attempted.has(entry.name));
+    if (!next) return !skipped;
+    attempted.add(next.name);
+    if (!(await clickStage(next.name, { patient: true }))) {
+      skipped = true;
+      continue;
+    }
+    let opened = false;
+    for (let wait = 0; wait < 12 && !opened; wait += 1) {
+      await page.waitForTimeout(400);
+      let state = await stageState(next.name);
+      // A stage missing here means the table is still reloading; it is not treated as open.
+      if (!state.open && wait === 2 && state.found) {
+        await clickStage(next.name, { patient: false });
+        state = await stageState(next.name);
+      }
+      opened = state.open;
+    }
+    if (!opened) skipped = true;
+  }
+  return false;
+}
+
 async function createArlingtonLiveTransport({ launchContext, username, password, loginUrl = null, log = () => {}, env = process.env }) {
   if (!launchContext) throw new Error("launchContext is required");
   const launched = await launchContext();
@@ -526,83 +636,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
   }
 
   async function expandWorkflow() {
-    let skipped = false;
-    for (let i = 0; i < 80; i += 1) {
-      const links = page.getByRole("link", { name: "Expand", exact: true });
-      const count = await links.count().catch(() => 0);
-      let target = null;
-      for (let n = 0; n < count; n += 1) {
-        const item = links.nth(n);
-        if (!(await item.isVisible().catch(() => false))) continue;
-        const inWorkflow = await item.evaluate((el) => {
-          if (el.getAttribute("data-sync-skip") === "1") return false;
-          const names = /Application Submittal|Completeness Check|Plan Review|Final Review|Issuance|Inspection/;
-          const reject = /More Details|Record Info|Payments|Create Amendment|Request Extension|Schedule or Request/;
-          let node = el;
-          for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
-            const nearby = [...(node.parentElement ? node.parentElement.children : [])]
-              .map((child) => (child.innerText || "").replace(/\s+/g, " ").trim())
-              .filter((text) => text && text.length < 80)
-              .join(" | ");
-            if (names.test(nearby) && !reject.test(nearby)) return true;
-          }
-          return false;
-        }).catch(() => false);
-        if (inWorkflow) {
-          target = item;
-          break;
-        }
-      }
-      if (!target) return !skipped;
-      // An open stage's link reads "Collapse", so a locator by the name "Expand" would then point at the next stage.
-      const link = await target.elementHandle().catch(() => null);
-      if (!link) return false;
-      const stageIsOpen = (el) => {
-        const countStages = (text) => {
-          const withoutFinal = text.replace(/Final Review/g, " ");
-          const withoutPlural = text.replace(/Inspections/g, " ");
-          let count = 0;
-          if (/Application Submittal/.test(text)) count += 1;
-          if (/Completeness Check/.test(text)) count += 1;
-          if (/Final Review/.test(text)) count += 1;
-          if (/Plan Review/.test(withoutFinal)) count += 1;
-          if (/Issuance/.test(text)) count += 1;
-          if (/\bInspection\b/.test(withoutPlural)) count += 1;
-          return count;
-        };
-        let node = el;
-        let block = null;
-        for (let depth = 0; node && depth < 10; depth += 1, node = node.parentElement) {
-          const text = (node.innerText || "").replace(/\s+/g, " ").trim();
-          const count = countStages(text);
-          if (count === 1) block = node;
-          if (count > 1) break;
-        }
-        if (!block) return false;
-        return /\bCollapse\b|Due on|Marked as/.test((block.innerText || "").replace(/\s+/g, " "));
-      };
-      const alreadyOpen = await link.evaluate(stageIsOpen).catch(() => false);
-      if (alreadyOpen) {
-        await link.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
-        await link.dispose().catch(() => {});
-        continue;
-      }
-      await paced(() => link.click({ timeout: 5000 })).catch(async () => {
-        await link.evaluate((el) => el.click()).catch(() => null);
-      });
-      let opened = false;
-      for (let wait = 0; wait < 12 && !opened; wait += 1) {
-        if (wait === 2) await link.evaluate((el) => el.click()).catch(() => null);
-        await page.waitForTimeout(400);
-        opened = await link.evaluate(stageIsOpen).catch(() => false);
-      }
-      if (!opened) {
-        skipped = true;
-        await link.evaluate((el) => el.setAttribute("data-sync-skip", "1")).catch(() => null);
-      }
-      await link.dispose().catch(() => {});
-    }
-    return false;
+    return expandProcessingStages(page, { paced });
   }
 
   async function cookieHeader(url) {
@@ -1653,4 +1687,4 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
   };
 }
 
-module.exports = { createArlingtonLiveTransport, arlingtonLoginUrl, capUrl };
+module.exports = { createArlingtonLiveTransport, expandProcessingStages, arlingtonLoginUrl, capUrl };
