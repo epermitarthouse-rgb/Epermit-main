@@ -162,6 +162,19 @@ function evaluatePgcAuthRequest(req) {
   return { allowed: true, rule: "login_open", reason: "portal login and project SSO hop" };
 }
 
+/**
+ * An empty project list is a portal-markup break only when rows were read and none carried a ProjectID.
+ * A blank or still-loading grid is not ready. That case is retried instead of failing the job permanently.
+ */
+function emptyGridOutcome(collection) {
+  const scanned = Number(collection && collection.rawRowsScanned) || 0;
+  const skipped = Number(collection && collection.skippedNoProjectId) || 0;
+  const valid = Number(collection && collection.validRowsWithProjectId) || 0;
+  if (valid > 0) return "ready";
+  if (scanned > 0 && skipped >= scanned) return "markup";
+  return "not_ready";
+}
+
 /** Login page state from URL and visible text (text never logged). */
 function classifyPgcPage({ url, text, hasPasswordField = false }) {
   const generic = dcLive.classifyLoginPage({ url: "about:blank", text, hasPasswordField: false });
@@ -330,22 +343,45 @@ async function createPgcLiveTransport(opts) {
     return dashboard;
   }
 
-  /** All My Projects rows, via the manual grid walker. One task per project can list the project twice. */
-  async function loadProjects() {
-    if (discovered) return discovered;
+  async function readDashboardProjects() {
     const dash = await getDashboard();
     const manual = scraper();
-    const rows = await withQuietConsole(async () => {
+    return withQuietConsole(async () => {
       const pager = await manual.detectPaginationMode(dash);
       const collection = await manual.collectAllProjects(dash, {
         initialMode: pager.mode,
         viewAllVisible: pager.viewAllVisible,
       });
-      return pgcNorm.rowsFromDashboard(collection && collection.projects);
+      return { rows: pgcNorm.rowsFromDashboard(collection && collection.projects), collection: collection || {} };
     });
-    if (!rows.length) throw new PortalChangedError("PGC project grid returned no projects");
-    discovered = rows;
-    return rows;
+  }
+
+  /** All My Projects rows, via the manual grid walker. One task per project can list the project twice. */
+  async function loadProjects() {
+    if (discovered) return discovered;
+    let result = await readDashboardProjects();
+    if (!result.rows.length && emptyGridOutcome(result.collection) !== "markup") {
+      log({
+        code: "grid_empty",
+        step: result.collection.loopExitReason || "first_read",
+        scanned: result.collection.rawRowsScanned || 0,
+        skipped: result.collection.skippedNoProjectId || 0,
+      });
+      if (isOpen(dashboard)) {
+        await dashboard.goto(DASHBOARD_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
+        await settle(dashboard, 3000);
+        assertHealthy();
+      }
+      result = await readDashboardProjects();
+    }
+    if (!result.rows.length) {
+      if (emptyGridOutcome(result.collection) === "markup") {
+        throw new PortalChangedError("PGC project rows have no ProjectID");
+      }
+      throw new TransientError("PGC project grid was not ready");
+    }
+    discovered = result.rows;
+    return discovered;
   }
 
   async function ensureApiSession() {
@@ -850,6 +886,7 @@ module.exports = {
   createPgcLiveTransport,
   evaluatePgcAuthRequest,
   classifyPgcPage,
+  emptyGridOutcome,
   isPgcBravaPublishWrite,
   liftPgcBravaPublishWrite,
   isPgcViewerOpenWrite,

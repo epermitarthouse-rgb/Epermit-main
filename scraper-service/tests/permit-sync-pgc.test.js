@@ -19,6 +19,12 @@ const lock = require("../lib/dc-credential-lock");
 
 const HOST = "https://eplans.princegeorgescountymd.gov";
 
+test("an empty PGC project grid is retried unless the rows themselves lost their ProjectID", () => {
+  assert.equal(live.emptyGridOutcome({ rawRowsScanned: 0, skippedNoProjectId: 0, validRowsWithProjectId: 0 }), "not_ready");
+  assert.equal(live.emptyGridOutcome({ rawRowsScanned: 10, skippedNoProjectId: 10, validRowsWithProjectId: 0 }), "markup");
+  assert.equal(live.emptyGridOutcome({ rawRowsScanned: 10, skippedNoProjectId: 2, validRowsWithProjectId: 8 }), "ready");
+});
+
 test("PGC report exports open the ePlans viewer, not the Montgomery WebUI host", () => {
   const { reportViewerUrl } = require("../permit-sync/deep/policy");
   const url = reportViewerUrl(

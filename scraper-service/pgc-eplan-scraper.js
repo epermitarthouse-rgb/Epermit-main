@@ -2322,6 +2322,12 @@ async function collectAllProjects(page, ctx) {
       `[PGC] discovery page ${pageNum} grid=${gridSnap.gridId || "(none)"} fullEnumeration=${fullEnumeration} rowCount=${pack.rows.length} dashboardPage=${gridSnap.currentPage} label="${gridSnap.pagerLabel}" range=${gridSnap.range ? `${gridSnap.range.start}-${gridSnap.range.end}/${gridSnap.range.total}` : "null"} labelShowsMore=${labelShowsMore} canPaginate=${canPaginate} mode=${paginationMode} firstPermit=${gridSnap.firstPermit || "n/a"} sig=${sig.slice(0, 80)}`,
     );
 
+    if (i === 0 && pack.rows.length === 0) {
+      loopExitReason = "first_page_empty";
+      console.log("[PGC] Pagination exit: first_page_empty — the project grid had no rows");
+      break;
+    }
+
     if (i > 0 && sig === lastSignature && idsOnPage.length > 0) {
       loopExitReason = "duplicate_row_signature";
       console.log(
@@ -2449,6 +2455,7 @@ async function collectAllProjects(page, ctx) {
     duplicateRowsSkipped,
     linkPatternSummary,
     targetFound,
+    loopExitReason,
   };
 }
 
