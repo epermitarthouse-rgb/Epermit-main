@@ -17,7 +17,7 @@ const { downloadEplanDocument, postPrepare, retryEplanDownload, sectionUnavailab
 const { streamHttpToFile } = require("./stream");
 const { classifyPortalBody, isLoginPage, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, browserActionable } = require("./content");
 const fs = require("node:fs");
-const { AuthError, PortalChangedError, RateLimitedError, SafetyViolationError, SessionEndedError } = require("../../core/errors");
+const { AuthError, PortalChangedError, RateLimitedError, SafetyViolationError, SessionEndedError, TransientError } = require("../../core/errors");
 const { challengeText, createAdaptivePace, limitFromStatus } = require("./pace");
 const { recordsNavigation } = require("./resume");
 
@@ -139,36 +139,57 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     }
   }
 
+  /** Page address without query or fragment, and the page title: enough to tell a blank page from a changed one. */
+  async function pageLabel() {
+    let where = "unknown";
+    try {
+      const u = new URL(page.url());
+      where = `${u.origin}${u.pathname}`;
+    } catch (_) { /* an unparsable address is reported as unknown */ }
+    const title = String(await page.title().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 80);
+    return { url: where, title };
+  }
+
   async function login() {
     const entry = arlingtonLoginUrl(loginUrl) || `${BASE}/Login.aspx`;
-    await paced(async () => {
-      try {
-        await page.goto(entry, { waitUntil: "commit", timeout: 90000 });
-      } catch (err) {
-        const title = await page.title().catch(() => "");
-        if (challengeText(title) || /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(page.url())) throw holdLimit(1800);
-        throw err;
-      }
-    }, { allowLogin: true });
     const userSel = "#ctl00_PlaceHolderMain_LoginBox_txtUserId, input[name*='txtUserId'], #username";
     const passSel = "#ctl00_PlaceHolderMain_LoginBox_txtPassword, input[name*='txtPassword'], #passwordRequired";
-    const deadline = Date.now() + 20000;
+    const formWaitMs = readMs(env, "PERMIT_SYNC_ARLINGTON_LOGIN_FORM_WAIT_MS", 20000);
+    const retryWaitMs = readMs(env, "PERMIT_SYNC_ARLINGTON_LOGIN_RETRY_WAIT_MS", 5000);
+    const attempts = 3;
     let form = null;
-    while (Date.now() < deadline && !form) {
-      for (const ctx of [page, ...page.frames()]) {
-        const user = ctx.locator(userSel).first();
-        const pass = ctx.locator(passSel).first();
-        if ((await user.count().catch(() => 0)) && (await pass.count().catch(() => 0))) {
-          form = { user, pass, ctx };
-          break;
+    for (let attempt = 1; attempt <= attempts && !form; attempt += 1) {
+      await paced(async () => {
+        try {
+          await page.goto(entry, { waitUntil: "commit", timeout: 90000 });
+        } catch (err) {
+          const title = await page.title().catch(() => "");
+          if (challengeText(title) || /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(page.url())) throw holdLimit(1800);
+          throw err;
         }
-      }
-      if (!form) await page.waitForTimeout(400);
-    }
-    if (!form) {
+      }, { allowLogin: true });
+      const deadline = Date.now() + formWaitMs;
+      do {
+        for (const ctx of [page, ...page.frames()]) {
+          const user = ctx.locator(userSel).first();
+          const pass = ctx.locator(passSel).first();
+          if ((await user.count().catch(() => 0)) && (await pass.count().catch(() => 0))) {
+            form = { user, pass, ctx };
+            break;
+          }
+        }
+        if (!form && Date.now() < deadline) await page.waitForTimeout(400);
+      } while (!form && Date.now() < deadline);
+      if (form) break;
       const title = await page.title().catch(() => "");
       if (challengeText(title) || /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(page.url())) throw holdLimit(1800);
-      throw new AuthError("Accela login form was not found");
+      const where = await pageLabel();
+      log({ code: "login_form_missing", attempt, of: attempts, url: where.url, title: where.title });
+      if (attempt === attempts) {
+        // No form is a portal that did not render it, not a refused password, so it must not count toward the auto-pause.
+        throw new TransientError(`Accela login form was not found after ${attempts} tries (page ${where.url}, title "${where.title}")`);
+      }
+      await page.waitForTimeout(retryWaitMs);
     }
     await form.user.fill(username);
     await form.pass.fill(password);

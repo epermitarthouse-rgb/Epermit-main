@@ -1663,3 +1663,65 @@ test("My Records with no record lists ends the run as a lost session, not a perm
   });
   await assert.rejects(capture({ result: { permit_id: "p" }, batch: listingBatch([]), job: { id: "j" }, record }), (e) => e.code === "session_ended");
 });
+
+/** A Playwright page stand-in for login: the form shows on the given load numbers, and Sign In lands on the given page. */
+function loginPage({ formOnLoads, afterSignIn = "https://aca-prod.accela.com/ARLINGTONCO/Dashboard.aspx" }) {
+  const state = { url: "about:blank", loads: 0, gotos: [], logs: [], filled: 0 };
+  const page = {
+    on() {}, async route() {}, frames() { return []; }, url() { return state.url; },
+    async title() { return "Please wait"; },
+    async goto(url) { state.loads += 1; state.gotos.push(url); state.url = `${url}?token=secret-token#frag`; },
+    locator() {
+      const here = formOnLoads.includes(state.loads);
+      return { first: () => ({ count: async () => (here ? 1 : 0), fill: async () => { state.filled += 1; }, click: async () => { state.url = afterSignIn; } }) };
+    },
+    async waitForURL() {}, async waitForTimeout() {},
+    async evaluate() { return false; },
+  };
+  const transport = createArlingtonLiveTransport({
+    launchContext: async () => ({ context: { newPage: async () => page, cookies: async () => [] }, close: async () => {} }),
+    username: "acct", password: "pw-secret",
+    log: (event) => state.logs.push(event),
+    env: {
+      PERMIT_SYNC_ARLINGTON_MIN_INTERVAL_MS: "0", PERMIT_SYNC_ARLINGTON_MAX_INTERVAL_MS: "0",
+      PERMIT_SYNC_ARLINGTON_LOGIN_FORM_WAIT_MS: "0", PERMIT_SYNC_ARLINGTON_LOGIN_RETRY_WAIT_MS: "0",
+    },
+  });
+  return { transport, state };
+}
+
+test("a missing Accela login form is reloaded and the login continues when the form shows up", async () => {
+  const run = loginPage({ formOnLoads: [2] });
+  await run.transport;
+  assert.equal(run.state.loads, 2, "the login page is loaded again once");
+  assert.equal(run.state.filled, 2, "the credentials were filled after the retry");
+  assert.deepEqual(run.state.logs.filter((e) => e.code === "login_form_missing").map((e) => e.attempt), [1]);
+  assert.ok(run.state.logs.some((e) => e.code === "login_ok"));
+});
+
+test("a login form that never shows is a transient portal error with the page recorded, not an auth failure", async () => {
+  const { classify } = require("../permit-sync/core/errors");
+  const run = loginPage({ formOnLoads: [] });
+  const err = await run.transport.then(() => null, (e) => e);
+  assert.ok(err, "the login failed");
+  assert.equal(err.code, "transient");
+  assert.notEqual(err.code, "auth_failed", "only auth_failed counts toward pausing the source");
+  assert.equal(classify(err).retryable, true);
+  assert.equal(run.state.loads, 3, "the login page is tried three times");
+  assert.match(err.message, /Accela login form was not found after 3 tries/);
+  assert.match(err.message, /https:\/\/aca-prod\.accela\.com\/ARLINGTONCO\/Login\.aspx/);
+  assert.match(err.message, /Please wait/);
+  const text = JSON.stringify([err.message, run.state.logs]);
+  assert.equal(/secret|token|frag|acct/.test(text), false, "no credential or query string is recorded");
+  assert.equal(run.state.filled, 0);
+});
+
+test("a wrong Accela password still fails as an auth failure", async () => {
+  const { classify } = require("../permit-sync/core/errors");
+  const run = loginPage({ formOnLoads: [1], afterSignIn: "https://aca-prod.accela.com/ARLINGTONCO/Login.aspx" });
+  const err = await run.transport.then(() => null, (e) => e);
+  assert.equal(err.code, "auth_failed");
+  assert.equal(err.message, "Accela login did not leave the login page");
+  assert.equal(classify(err).code, "auth_failed");
+  assert.equal(run.state.loads, 1, "a refused password is not retried");
+});
