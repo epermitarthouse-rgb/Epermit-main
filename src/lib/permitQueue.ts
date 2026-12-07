@@ -206,12 +206,24 @@ export interface FileGroup {
   latest: Row;
 }
 
+export interface FileGroupOptions {
+  /**
+   * Two rows with one name in one folder and the same version (or none) are two files, not versions of one file.
+   * Arlington lists such rows (two Review Results letters with one name and one date); ProjectDox does not use this.
+   */
+  keepSameVersion?: boolean;
+}
+
 /** ProjectDox issues a new file id per version; versions of one drawing share folder and file name. */
-export function groupFileVersions(documents: Row[]): FileGroup[] {
+export function groupFileVersions(documents: Row[], options: FileGroupOptions = {}): FileGroup[] {
   const groups = new Map<string, Row[]>();
   for (const d of documents) {
     const name = str(d.original_file_name) || str(d.file_name) || str(d.portal_file_id);
-    const key = `${str(d.portal_folder_id)}::${name.toLowerCase()}`;
+    const base = `${str(d.portal_folder_id)}::${name.toLowerCase()}`;
+    let key = base;
+    if (options.keepSameVersion) {
+      for (let n = 1; (groups.get(key) ?? []).some((have) => str(have.version) === str(d.version)); n += 1) key = `${base}#${n}`;
+    }
     groups.set(key, [...(groups.get(key) ?? []), d]);
   }
   return [...groups.entries()]
@@ -235,7 +247,7 @@ export interface FolderNode {
  * parent cycle is cut, so every folder is shown exactly once. Files without a known folder are
  * returned separately.
  */
-export function buildFolderTree(folders: Row[], documents: Row[]): { roots: FolderNode[]; unfiled: FileGroup[] } {
+export function buildFolderTree(folders: Row[], documents: Row[], options: FileGroupOptions = {}): { roots: FolderNode[]; unfiled: FileGroup[] } {
   const byId = new Map(folders.map((f) => [str(f.portal_folder_id), f]));
   const docsByFolder = new Map<string, Row[]>();
   const unfiledDocs: Row[] = [];
@@ -260,7 +272,7 @@ export function buildFolderTree(folders: Row[], documents: Row[]): { roots: Fold
       .map(build)
       .filter((n): n is FolderNode => n !== null)
       .sort((a, b) => str(a.folder.name).localeCompare(str(b.folder.name)));
-    const files = groupFileVersions(docsByFolder.get(id) ?? []);
+    const files = groupFileVersions(docsByFolder.get(id) ?? [], options);
     return { folder: byId.get(id) as Row, children, files, totalFiles: files.length + children.reduce((n, c) => n + c.totalFiles, 0) };
   };
   const nodes = roots.map(build).filter((n): n is FolderNode => n !== null);
@@ -270,7 +282,7 @@ export function buildFolderTree(folders: Row[], documents: Row[]): { roots: Fold
     if (node) nodes.push(node);
   }
   nodes.sort((a, b) => str(a.folder.name).localeCompare(str(b.folder.name)));
-  return { roots: nodes, unfiled: groupFileVersions(unfiledDocs) };
+  return { roots: nodes, unfiled: groupFileVersions(unfiledDocs, options) };
 }
 
 /**

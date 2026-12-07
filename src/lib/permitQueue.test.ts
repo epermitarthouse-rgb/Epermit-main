@@ -236,6 +236,24 @@ describe('files: viewer gating, versions and folder tree', () => {
     assert.equal(a.latest.id, '2');
   });
 
+  it('keeps two rows with one name and one version apart only when asked, and still groups real versions', () => {
+    const same = [
+      { id: '1', portal_folder_id: 'f', file_name: 'Review Results Letter - 12/2/2025', version: null },
+      { id: '2', portal_folder_id: 'f', file_name: 'Review Results Letter - 12/2/2025', version: null },
+      { id: '3', portal_folder_id: 'f', file_name: 'Plans.pdf', version: 1 },
+      { id: '4', portal_folder_id: 'f', file_name: 'Plans.pdf', version: 2 },
+    ];
+    // Without the option the rows collapse as before (ProjectDox portals).
+    assert.equal(groupFileVersions(same).length, 2);
+    const kept = groupFileVersions(same, { keepSameVersion: true });
+    assert.equal(kept.length, 3);
+    assert.deepEqual(kept.filter((g) => g.versions.length === 1 && String(g.latest.file_name).startsWith('Review')).map((g) => g.latest.id).sort(), ['1', '2']);
+    assert.deepEqual(kept.find((g) => g.latest.file_name === 'Plans.pdf')!.versions.map((v) => v.id), ['4', '3']);
+    const tree = buildFolderTree([{ id: 'x', portal_folder_id: 'f', name: 'Attachments' }], same, { keepSameVersion: true });
+    assert.equal(tree.roots[0].files.length, 3);
+    assert.equal(tree.roots[0].totalFiles, 3);
+  });
+
   it('builds the folder tree from parent_portal_folder_id, cuts cycles and keeps unfiled files', () => {
     const { roots, unfiled } = buildFolderTree(
       [

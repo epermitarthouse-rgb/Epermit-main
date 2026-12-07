@@ -228,6 +228,66 @@ describe("Permit Queue detail", () => {
     assert.match(payments, /no amounts are shown/);
   });
 
+  describe("Arlington record fixes (module, same-name files, review history)", () => {
+    const base = detail();
+    const arl = (over: Partial<PermitDetail> = {}): PermitDetail => detail({
+      permit: { ...base.permit, adapter_key: "arlington-accela", jurisdiction: "Arlington County", permit_number: "COFO25-00233", title: "Certificate of Occupancy", status_raw: "Awaiting Inspection", portal_record_id: "25REC-00000-0080Q|Zoning" },
+      sections: ["status", "info", "tasks", "workflows", "reviews", "files"].map(ok),
+      comments: [], responses: [],
+      workflows: [
+        { id: "w1", name: "Plan Review", state: "Complete" },
+        { id: "h1", name: "Zoning Permit Tech", subtype: "Review Status & History", state: "Accepted", coordinator_group: "Zoning Permit Tech", version_num: 2, version_title: "Complete", started_at: "2025-12-30T00:00:00Z", completed_at: "2026-01-05T00:00:00Z" },
+        { id: "h2", name: "ISD - Permit Specialist: Intake", subtype: "Review Status & History", state: "Accepted", coordinator_group: "ISD - Permit Specialist: Intake", version_num: 1, version_title: "Complete", started_at: "2025-12-23T00:00:00Z", completed_at: "2025-12-29T00:00:00Z" },
+      ],
+      tasks: [{ id: "t1", name: "Approved", workflow_portal_id: "Plan Review", status: "Approved" }],
+      folders: [
+        { id: "r", portal_folder_id: "accela", name: "Record Info" },
+        { id: "a", portal_folder_id: "accela:attachments", name: "Attachments", parent_portal_folder_id: "accela", files_count: 3 },
+        { id: "e", portal_folder_id: "eplan", name: "ePlan Review" },
+        { id: "m", portal_folder_id: "eplan:results", name: "Review Results & Mark-ups", parent_portal_folder_id: "eplan", files_count: 3 },
+      ],
+      documents: [
+        { id: "d1", portal_file_id: "accela:ctl02", portal_folder_id: "accela:attachments", file_name: "Review Results Letter - 12/2/2025", uploaded_at: "2025-12-02T00:00:00Z", download_permitted: true, download_status: "stored", storage_path: "p/a.pdf" },
+        { id: "d2", portal_file_id: "accela:ctl03", portal_folder_id: "accela:attachments", file_name: "Review Results Letter - 12/2/2025", uploaded_at: "2025-12-02T00:00:00Z", download_permitted: true, download_status: "stored", storage_path: "p/b.pdf" },
+        { id: "d3", portal_file_id: "eplan:1", portal_folder_id: "eplan:results", file_name: "Review Results Letter - 4/15/2025", uploaded_at: "2025-04-15T00:00:00Z", download_permitted: true, download_status: "stored", storage_path: "p/c.pdf" },
+      ],
+      snapshots: [
+        // An older capture: the header has no module and the status was read as Expired.
+        { id: "s1", section: "status", source_kind: "html", captured_at: "2026-12-04T06:34:00Z", payload: { header: { statusRaw: "Awaiting Inspection", expirationRaw: "05/29/2027" } } },
+        { id: "s2", section: "info", source_kind: "html", captured_at: "2026-12-04T06:34:00Z", payload: { groups: [{ title: "Record Details", fields: [{ label: "Work Location", value: "4834 LANGSTON BLVD" }] }] } },
+      ],
+      ...over,
+    });
+
+    it("fills the blank Module from the record id and shows the record title and status", () => {
+      const html = render(createElement(ArlingtonRecordView, { detail: arl(), isAdmin: false, panel: "record_details" }));
+      assert.match(html, /Certificate of Occupancy/);
+      assert.match(html, /Record Status: Awaiting Inspection/);
+      assert.match(html, /Module:<\/span> Zoning/);
+      const stored = arl({ snapshots: [{ id: "s1", section: "status", source_kind: "html", captured_at: "2026-12-04T06:34:00Z", payload: { header: { statusRaw: "Awaiting Inspection", module: "Building" } } }] });
+      assert.match(render(createElement(ArlingtonRecordView, { detail: stored, isAdmin: false, panel: "record_details" })), /Module:<\/span> Building/);
+    });
+
+    it("keeps two attachments with one name and one date as two rows", () => {
+      const html = render(createElement(ArlingtonRecordView, { detail: arl(), isAdmin: false, panel: "attachments" }));
+      assert.equal((html.match(/Review Results Letter - 12\/2\/2025/g) ?? []).length, 2);
+      assert.doesNotMatch(html, /Earlier versions/);
+    });
+
+    it("shows Review Status & History under Plan Review and not as a Processing Status stage", () => {
+      const plan = render(createElement(ArlingtonRecordView, { detail: arl(), isAdmin: false, panel: "plan_review" }));
+      assert.match(plan, /data-review-history/);
+      assert.match(plan, /Review Status &amp; History \(2\)/);
+      assert.equal((plan.match(/data-review-history-row/g) ?? []).length, 2);
+      assert.match(plan, /Zoning Permit Tech/);
+      assert.match(plan, /12\/30\/2025 - 01\/05\/2026 \(Complete\)/);
+      assert.ok(plan.indexOf("Zoning Permit Tech") < plan.indexOf("ISD - Permit Specialist: Intake"), "latest cycle first");
+      const processing = render(createElement(ArlingtonRecordView, { detail: arl(), isAdmin: false, panel: "processing_status" }));
+      assert.doesNotMatch(processing, /Zoning Permit Tech/);
+      assert.match(processing, /Plan Review/);
+    });
+  });
+
   describe("Arlington record navigation follows what the portal offers for each record", () => {
     const base = detail();
     const portalNav = (html: string) => (/data-arlington-nav[^>]*>([\s\S]*?)<\/nav>/.exec(html) ?? [])[1] ?? "";

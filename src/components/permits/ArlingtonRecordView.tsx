@@ -58,6 +58,15 @@ function accelaDate(value: unknown): string {
   return match ? `${match[2]}/${match[3]}/${match[1]}` : "";
 }
 
+const HISTORY_SUBTYPE = "Review Status & History";
+
+/** The module is the last part of an Accela portal record id ("25REC-00000-0080Q|Zoning"). */
+function moduleOfRecordId(id: unknown): string {
+  const text = str(id);
+  const at = text.lastIndexOf("|");
+  return at >= 0 ? text.slice(at + 1).trim() : "";
+}
+
 /** Rows the portal no longer lists, shown as they were captured. */
 function asCaptured(rows: Row[]): Row[] {
   return rows.map((row) => ({ ...row, removed_at: null }));
@@ -193,7 +202,10 @@ export function ArlingtonRecordView({
   const tasks = currentRows(d.tasks);
   const inspections = inspectionRows(d.tasks);
   const processing = tasks.filter((task) => str(task.workflow_portal_id) !== "Inspections");
-  const stages = workflows.filter((row) => str(row.name) && str(row.name) !== "Inspections");
+  const reviewHistory = workflows
+    .filter((row) => str(row.subtype) === HISTORY_SUBTYPE)
+    .sort((a, b) => Number(b.version_num ?? 0) - Number(a.version_num ?? 0) || str(a.name).localeCompare(str(b.name)));
+  const stages = workflows.filter((row) => str(row.name) && str(row.name) !== "Inspections" && str(row.subtype) !== HISTORY_SUBTYPE);
   const extraStages = [...new Set(processing.map((task) => str(task.workflow_portal_id)).filter(Boolean))]
     .filter((name) => !stages.some((row) => str(row.name) === name));
   const folders = currentRows(d.folders);
@@ -275,7 +287,7 @@ export function ArlingtonRecordView({
           <Bar>Record Details</Bar>
           <div className="space-y-3 px-3 pb-4">
             <Field label="Review type:" value={str(header.reviewType)} />
-            <Field label="Module:" value={str(header.module)} />
+            <Field label="Module:" value={str(header.module) || moduleOfRecordId(p.portal_record_id)} />
             {detailGroups.map((group) => (
               <div key={groupTitle(group)} className="space-y-1">
                 {groupTitle(group) && groupTitle(group) !== "Record Details" ? <h3 className="text-sm font-semibold">{groupTitle(group)}</h3> : null}
@@ -370,7 +382,7 @@ export function ArlingtonRecordView({
           <div className="space-y-3 px-3 py-3">
             <SectionNotice section={attachments} />
             {attachmentDocs.length || attachments.state === "available" ? (
-              <FilesSectionView folders={attachmentFolders} documents={attachmentDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+              <FilesSectionView folders={attachmentFolders} documents={attachmentDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} keepSameNameFiles />
             ) : null}
             <EarlierFiles docs={earlierAttachmentDocs} open={!attachmentDocs.length} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
           </div>
@@ -421,9 +433,37 @@ export function ArlingtonRecordView({
               </div>
             ))}
             {eplanDocs.length || plan.state === "available" ? (
-              <FilesSectionView folders={planFolders} documents={eplanDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+              <FilesSectionView folders={planFolders} documents={eplanDocs} state={section("files")} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} keepSameNameFiles />
             ) : null}
             <EarlierFiles docs={earlierEplanDocs} open={!eplanDocs.length} onViewDocument={onViewDocument} busyDocumentId={busyDocumentId} />
+            {reviewHistory.length ? (
+              <div className="space-y-2" data-review-history>
+                <h3 className="text-sm font-semibold">Review Status & History ({reviewHistory.length})</h3>
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b text-left text-xs text-muted-foreground">
+                      <th className="py-1 pr-3">Review Cycle #</th>
+                      <th className="py-1 pr-3">Review Group</th>
+                      <th className="py-1 pr-3">Decision</th>
+                      <th className="py-1 pr-3">Cycle</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reviewHistory.map((row) => (
+                      <tr key={str(row.id) || str(row.portal_workflow_id)} className="border-b" data-review-history-row>
+                        <td className="py-1 pr-3">{str(row.version_num) || "—"}</td>
+                        <td className="py-1 pr-3">{str(row.coordinator_group) || str(row.name) || "—"}</td>
+                        <td className="py-1 pr-3">{str(row.state) || "—"}</td>
+                        <td className="py-1 pr-3">
+                          {[accelaDate(row.started_at), accelaDate(row.completed_at)].filter(Boolean).join(" - ") || "—"}
+                          {str(row.version_title) ? ` (${str(row.version_title)})` : ""}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
             {d.comments.length || plan.state === "available" ? (
               <>
                 <h3 className="text-sm font-semibold">Review Comments ({currentRows(d.comments).length})</h3>

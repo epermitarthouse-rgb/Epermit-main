@@ -296,6 +296,7 @@ export function FilesSectionView({
   onViewDocument,
   busyDocumentId,
   adapterKey,
+  keepSameNameFiles,
 }: {
   folders: Row[];
   documents: Row[];
@@ -305,9 +306,11 @@ export function FilesSectionView({
   busyDocumentId?: string | null;
   /** The permit's portal adapter; omit for the generic file wording. */
   adapterKey?: string;
+  /** Rows with one name and one version in one folder are separate files (Arlington), not versions of one. */
+  keepSameNameFiles?: boolean;
 }) {
   const visibleDocs = currentRows(documents);
-  const { roots, unfiled } = buildFolderTree(currentRows(folders), visibleDocs);
+  const { roots, unfiled } = buildFolderTree(currentRows(folders), visibleDocs, { keepSameVersion: keepSameNameFiles });
   const stored = visibleDocs.filter((d) => documentViewState(d) === "viewable").length;
   return (
     <div className="space-y-4">
