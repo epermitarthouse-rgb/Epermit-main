@@ -6,8 +6,10 @@
  */
 
 const STATUS_PHRASES = Object.freeze([
+  "Issued Awaiting Inspection",
   "Issued Awaiting Insp",
   "Awaiting Final Inspection",
+  "Awaiting Inspection",
   "Finaled",
   "Expired",
   "Withdrawn",
@@ -25,6 +27,10 @@ const STAGES = Object.freeze([
 ]);
 
 const CONTACT_LABEL = /phone|e-?mail|fax|mobile/i;
+
+/** Record page menu entries. They are navigation, never a project description. */
+const MENU_WORDS = "processing status|related records|record details|record info|attachments|inspections|plan review|payments|fees|more details|create amendment|valuation calculator|conditions(?:\\s+\\d+)?";
+const MENU_VALUE = new RegExp(`^(?:${MENU_WORDS})(?:\\s*,\\s*(?:${MENU_WORDS}))*$`, "i");
 
 function decode(value) {
   return String(value || "")
@@ -71,8 +77,17 @@ function headerStatus(text) {
     const value = headed[1].trim();
     const lead = STATUS_PHRASES.find((phrase) => value === phrase || value.startsWith(`${phrase} `));
     if (lead) return lead;
+    // The portal's own wording for a status this list does not know. It is not replaced by a phrase found elsewhere on the page.
+    const own = value.replace(/\s+(?:Expiration|Expires|Module|Review Type|Record|Work Location|Description)\b[\s\S]*$/i, "").trim();
+    if (own.length >= 3 && own.length <= 40) return own;
   }
   return statusPhrase(flat);
+}
+
+/** The record type printed under the record number, for example "Certificate of Occupancy". */
+function headerTitle(text) {
+  const m = /\bRecord\s+[A-Z][A-Z0-9-]*\d[A-Z0-9-]*\s*:\s*(.{2,120}?)\s+Record Status\s*:/i.exec(String(text || ""));
+  return m ? m[1].trim() : null;
 }
 
 function parseShowing(html) {
@@ -120,6 +135,7 @@ function parseRecordHeader(html) {
   return {
     permitNumber: recordNumber(text),
     statusRaw: headerStatus(text),
+    title: headerTitle(text),
     expirationRaw: exp ? exp[1] : null,
     reviewType: (/Review Type:?\s*(\d{1,6})/i.exec(text) || [])[1] || null,
   };
@@ -166,8 +182,7 @@ function parseInfoFields(html) {
     let value = valueLines.slice(0, 2).join(", ");
     if (found[i].label === "Work Location") value = valueLines.find((line) => STREET.test(line)) || lines.find((line) => STREET.test(line)) || "";
     if (found[i].label === "Owner") value = valueLines.find((line) => !STREET.test(line)) || "";
-    const menuValue = /^(?:processing status|related records|record details|record info|attachments|inspections|plan review|payments|fees|more details|create amendment)(?:\s*,\s*(?:processing status|related records|record details|record info|attachments|inspections|plan review|payments|fees|more details|create amendment))*$/i;
-    if (found[i].label === "Project Description" && menuValue.test(value)) continue;
+    if (found[i].label === "Project Description" && MENU_VALUE.test(value)) continue;
     if (value) out.push({ label: found[i].label, value });
   }
   if (!out.some((field) => field.label === "Work Location")) {
@@ -305,18 +320,29 @@ function parseProjectInformation(text) {
   return out;
 }
 
+/** A review comment's portal status. "VOID Open" is one VOID comment, not a void comment that is still open. */
+function commentStatus(text) {
+  if (/\bVOID\b/i.test(text)) return "VOID";
+  return ["Resolved", "Open", "Accepted"].find((s) => text.includes(s)) || null;
+}
+
+/** CB-12, or a department reference such as CPHD-PT-1, Z-PT-2, DHS-EH-1. */
+const COMMENT_ID = /\b((?:[A-Z]{1,6}-){1,3}\d+)\b/;
+
 function parseReviewComments(html) {
   const rows = [];
-  for (const tr of rowsOf(html)) {
+  // The ePlan page keeps other grids beside the comments table; a sheet number there is not a comment id.
+  const scoped = tablesOf(html).find((table) => table.id === "TableComments");
+  for (const tr of rowsOf(scoped ? scoped.html : html)) {
     const text = stripTags(tr);
-    const id = /\b((?:[A-Z]{1,4})-\d+)\b/.exec(text);
+    const id = COMMENT_ID.exec(text);
     if (!id) continue;
-    const status = ["VOID Open", "Resolved", "Open", "Accepted"].find((s) => text.includes(s)) || null;
+    const status = commentStatus(text);
     rows.push({ id: id[1], status, body: text, cycle: (/Cycle\s*(\d+)/i.exec(text) || [])[1] || null });
   }
   if (rows.length) return rows;
   const flat = stripTags(html).replace(/\s+/g, " ");
-  const re = /\b(CB-\d+)\b(.{0,300}?)\b(VOID Open|Resolved|Open|Accepted)\b/gi;
+  const re = /\b(CB-\d+)\b(.{0,300}?)\b(VOID Open|VOID|Resolved|Open|Accepted)\b/gi;
   const seen = new Set();
   let match;
   while ((match = re.exec(flat))) {
@@ -324,7 +350,7 @@ function parseReviewComments(html) {
     seen.add(match[1]);
     rows.push({
       id: match[1],
-      status: match[3],
+      status: commentStatus(match[3]),
       body: `${match[1]} ${match[2]} ${match[3]}`.replace(/\s+/g, " ").trim(),
       cycle: (/Cycle\s*(\d+)/i.exec(match[2]) || [])[1] || null,
     });
@@ -340,23 +366,120 @@ function isPortalFileName(name) {
   return true;
 }
 
+/** Each table with its id, so a row is read from the table it belongs to. */
+function tablesOf(html) {
+  return (String(html || "").match(/<table\b[\s\S]*?<\/table>/gi) || []).map((table) => ({
+    id: (/^<table\b[^>]*\bid=["']([^"']+)["']/i.exec(table) || [])[1] || null,
+    html: table,
+  }));
+}
+
+function allCellsOf(row) {
+  return [...String(row).matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((m) => stripTags(m[1]));
+}
+
+/** "Rev 2", "Revision 3" and a plain "1" in a Revision column are revision number 1..n. */
+function revisionNumber(text) {
+  const m = /^(?:rev(?:ision)?\.?\s*#?\s*)?(\d{1,3})$/i.exec(String(text || "").trim());
+  return m ? Number(m[1]) : null;
+}
+
+/** The revision for a row: the Revision column when the header names one, else a labelled "Rev n" cell. */
+function rowRevision(rowCells, headerCells) {
+  const col = headerCells.findIndex((h) => /^revision\b/i.test(h));
+  if (col >= 0 && headerCells.length === rowCells.length) {
+    const n = revisionNumber(rowCells[col]);
+    if (n !== null) return n;
+  }
+  for (const cell of rowCells.slice(1)) {
+    if (/^rev(?:ision)?\.?\s*#?\s*\d{1,3}$/i.test(cell.trim())) return revisionNumber(cell);
+  }
+  return null;
+}
+
 /**
  * ePlan document table. plandocid is the Download input's name.
  * A Delete or Browse input is not a file id. A row with no Download input is still a document
- * when its name is a file name.
+ * when its name is a file name. Pass only the visible table's markup: the portal keeps the Plan Set
+ * table (#docset) and the Supporting Documents table (#RequiredDocuments) in the same page, and
+ * only the one on screen belongs to the folder being read. A Supporting Documents row (Delete
+ * only, no Download) carries `supporting: true`, its Delete id and its document type.
  */
 function parseEplanDocuments(html) {
   const rows = [];
-  for (const tr of rowsOf(html)) {
-    const download = /<input\b[^>]*(?:title=["']Download["']|class=["'][^"']*\bdocaction\b[^"']*["'])[^>]*>/i.exec(tr);
-    const named = download && /name=["'](\d{5,})["']/i.exec(download[0]);
-    const cells = cellsOf(tr);
-    if (!cells.length || /^name$/i.test(cells[0])) continue;
-    const rawDate = cells.find((c) => /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(c)) || null;
-    const name = cells.find((c) => c !== rawDate && !/^(download|delete|browse|upload)$/i.test(c)) || null;
-    if (!isPortalFileName(name)) continue;
-    if (!named && !/\.[A-Za-z0-9]{2,5}$/.test(name)) continue;
-    rows.push({ name, plandocid: named ? named[1] : null, downloadable: Boolean(named), rawDate });
+  const tables = tablesOf(html);
+  const sources = tables.length ? tables : [{ id: null, html: String(html || "") }];
+  const headerOf = (source) => rowsOf(source).map(allCellsOf).find((cells) => cells.some((c) => /^name$/i.test(c))) || [];
+  // A scrolling DataTable prints its header in a separate table from its body.
+  const sharedHeader = sources.map((t) => headerOf(t.html)).find((cells) => cells.length) || [];
+  for (const table of sources) {
+    const header = headerOf(table.html).length ? headerOf(table.html) : (table.id === "RequiredDocuments" ? [] : sharedHeader);
+    for (const tr of rowsOf(table.html)) {
+      const download = /<input\b[^>]*(?:title=["']Download["']|class=["'][^"']*\bdocaction\b[^"']*["'])[^>]*>/i.exec(tr);
+      const named = download && /name=["'](\d{5,})["']/i.exec(download[0]);
+      const cells = cellsOf(tr);
+      if (!cells.length || /^name$/i.test(cells[0])) continue;
+      const rawDate = cells.find((c) => /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(c)) || null;
+      const name = cells.find((c) => c !== rawDate && !/^(download|delete|browse|upload)$/i.test(c)) || null;
+      if (!isPortalFileName(name)) continue;
+      if (!named && !/\.[A-Za-z0-9]{2,5}$/.test(name)) continue;
+      const deleteInput = !named && /<input\b[^>]*(?:title=["']Delete|class=["'][^"']*\bfiledelete\b)[^>]*>/i.exec(tr);
+      const deleteId = deleteInput ? ((/name=["'](?:Delete)?(\d{5,})["']/i.exec(deleteInput[0]) || [])[1] || null) : null;
+      const supporting = table.id === "RequiredDocuments" || (Boolean(deleteInput) && header.some((h) => /^document type$/i.test(h)));
+      rows.push({
+        name,
+        plandocid: named ? named[1] : null,
+        downloadable: Boolean(named),
+        rawDate,
+        table: table.id,
+        revision: supporting ? null : rowRevision(allCellsOf(tr), header),
+        ...(supporting ? { supporting: true, deleteId, documentType: cells.find((c) => c !== name && c !== rawDate && !/^(download|delete)$/i.test(c)) || null } : {}),
+      });
+    }
+  }
+  return rows;
+}
+
+/** A cycle's dates are printed once on its heading row; a later page continues the cycle without it. */
+function fillCycleDates(rows) {
+  const dates = new Map();
+  for (const row of rows) {
+    if (row.startRaw && !dates.has(row.cycle)) dates.set(row.cycle, { startRaw: row.startRaw, endRaw: row.endRaw, cycleStatus: row.cycleStatus });
+  }
+  return rows.map((row) => (row.startRaw || !dates.has(row.cycle) ? row : { ...row, ...dates.get(row.cycle) }));
+}
+
+/**
+ * Review Status & History (the ePlan DataTable #TableHistory). Cycle heading rows read
+ * "Review Cycle 2: 12/30/2025 - 1/5/2026 (Complete)"; the rows under one are cycle, review group, decision.
+ * The dates are Accela M/D/YYYY and stay raw here.
+ */
+function parseReviewHistory(html) {
+  const sources = tablesOf(html).filter((table) => table.id === "TableHistory");
+  const rows = [];
+  let head = null;
+  for (const table of sources.length ? sources : tablesOf(html)) {
+    for (const tr of rowsOf(table.html)) {
+      const cells = cellsOf(tr);
+      if (!cells.length || /^review cycle #$/i.test(cells[0]) || /^loading\.\.\.$/i.test(cells[0]) || /no data available/i.test(cells[0])) continue;
+      const heading = /^Review Cycle\s*(?:All\s*)?(\d+)\s*:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})?\s*(?:\(([^)]*)\))?/i.exec(cells[0]);
+      if (heading) {
+        head = { cycle: Number(heading[1]), startRaw: heading[2], endRaw: heading[3] || null, cycleStatus: (heading[4] || "").trim() || null };
+        continue;
+      }
+      if (cells.length < 3 || !/^\d{1,3}$/.test(cells[0]) || !/[A-Za-z]/.test(cells[1])) continue;
+      const cycle = Number(cells[0]);
+      const own = head && head.cycle === cycle ? head : null;
+      rows.push({
+        cycle,
+        group: cells[1],
+        decision: cells[2],
+        extra: cells.slice(3),
+        startRaw: own ? own.startRaw : null,
+        endRaw: own ? own.endRaw : null,
+        cycleStatus: own ? own.cycleStatus : null,
+      });
+    }
   }
   return rows;
 }
@@ -523,6 +646,10 @@ module.exports = {
   parseReviewComments,
   isPortalFileName,
   parseEplanDocuments,
+  parseReviewHistory,
+  fillCycleDates,
+  COMMENT_ID,
+  MENU_VALUE,
   parseAccelaAttachments,
   isProjectInfoDump,
   relatedDumpText,

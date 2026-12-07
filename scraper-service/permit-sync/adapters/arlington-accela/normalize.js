@@ -9,6 +9,7 @@
 
 const { keyedItem } = require("../../core/canonical");
 const { accelaDate, dateForKind } = require("./dates");
+const { MENU_VALUE } = require("./parse");
 
 const ADAPTER_KEY = "arlington-accela";
 const JURISDICTION = "Arlington County";
@@ -23,6 +24,7 @@ const STATUS_MAP = Object.freeze({
   withdrawn: "withdrawn",
   approved: "approved",
   "awaiting final inspection": "inspection",
+  "awaiting inspection": "inspection",
 });
 
 function str(v) {
@@ -86,6 +88,7 @@ function statusFields(header) {
     status: mapStatus(h.statusRaw),
     status_raw: str(h.statusRaw),
     review_type: str(h.reviewType),
+    ...(str(h.title) ? { title: str(h.title) } : {}),
     project_end_date: accelaDate(h.expirationRaw),
     ...(number ? {
       permit_number: number,
@@ -94,6 +97,7 @@ function statusFields(header) {
     summary: {
       source: "accela_header",
       module: str(h.module),
+      title: str(h.title),
       expiration: accelaDate(h.expirationRaw),
     },
   };
@@ -109,7 +113,7 @@ function infoFields(rows) {
     return null;
   };
   const address = pick("Address", "Project Address", "Work Location");
-  const menuDescription = /^(?:processing status|related records|record details|record info|attachments|inspections|plan review|payments|fees|more details|create amendment)(?:\s*,\s*(?:processing status|related records|record details|record info|attachments|inspections|plan review|payments|fees|more details|create amendment))*$/i;
+  const menuDescription = MENU_VALUE;
   const description = ["Description", "Project Description", "Work Description", "Plan Review Project Name"]
     .map((label) => byLabel.get(label.toLowerCase()))
     .find((value) => value && !menuDescription.test(value)) || null;
@@ -198,20 +202,63 @@ function mergeReviewRows(rows) {
   return [...byId.values()];
 }
 
+/** The portal's own review status. A VOID comment is VOID, not "VOID Open". */
+function reviewStatus(value) {
+  const s = str(value);
+  if (!s) return null;
+  return /^void\b/i.test(s) ? "VOID" : s;
+}
+
+function reviewCycle(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(/\d+/.exec(String(value)) ? /\d+/.exec(String(value))[0] : NaN);
+  return Number.isFinite(n) ? n : null;
+}
+
 function reviewItems(rows) {
   return mergeReviewRows(rows).map((row) => keyedItem(row.id, {
     ref_number: null,
     department: str(row.department) || "Review Comments",
     reviewer_name: null,
     reviewer_role: null,
-    cycle: row.cycle === null || row.cycle === undefined || row.cycle === "" ? null : Number(row.cycle),
-    status: str(row.status),
+    cycle: reviewCycle(row.cycle),
+    status: reviewStatus(row.status),
     comment_type: str(row.id),
     body: str(row.body),
     file_name: str(row.fileName),
     reviewed_at: accelaDate(row.reviewedRaw),
     source_kind: "html",
   }));
+}
+
+const HISTORY_SUBTYPE = "Review Status & History";
+
+/**
+ * Review Status & History rows, kept as permit_workflows rows (subtype "Review Status & History"):
+ * name and coordinator_group are the review group, state is the decision, version_num is the cycle,
+ * started_at and completed_at are the cycle dates, and version_title is the cycle's own status.
+ */
+function reviewHistoryItems(rows) {
+  const seen = new Map();
+  const out = [];
+  for (const row of rows || []) {
+    if (!row || !str(row.group)) continue;
+    const base = `${HISTORY_SUBTYPE}|${row.cycle}|${str(row.group)}|${str(row.decision) || ""}`;
+    const n = seen.get(base) || 0;
+    seen.set(base, n + 1);
+    out.push(keyedItem(`${base}|${n}`, {
+      name: str(row.group),
+      subtype: HISTORY_SUBTYPE,
+      state: str(row.decision),
+      current_activity: Array.isArray(row.extra) && row.extra.length ? row.extra.join(" · ") : null,
+      coordinator_group: str(row.group),
+      version_num: Number.isInteger(row.cycle) ? row.cycle : null,
+      version_title: str(row.cycleStatus),
+      started_at: accelaDate(row.startRaw),
+      completed_at: accelaDate(row.endRaw),
+    }));
+  }
+  return out;
 }
 
 function sizeBytes(text) {
@@ -336,6 +383,8 @@ module.exports = {
   inspectionItems,
   projectInfoFields,
   reviewItems,
+  reviewHistoryItems,
+  HISTORY_SUBTYPE,
   fileItems,
   sizeBytes,
 };

@@ -182,7 +182,7 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
     let relatedForNavigation = part.related;
 
     if (part.header && part.header.statusRaw) {
-      sections.status = { status: "ok", sourceKind: "html", fields: n.statusFields({ ...part.header, module: part.module }), raw: { header: part.header } };
+      sections.status = { status: "ok", sourceKind: "html", fields: n.statusFields({ ...part.header, module: part.module }), raw: { header: { ...part.header, module: part.module || null } } };
     } else {
       sections.status = { status: "failed", sourceKind: "html", error: "accela header status was not read" };
     }
@@ -191,7 +191,9 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
       const groups = [{ title: "Record Details", fields: part.info }];
       const infoErrors = [];
       let projectFields = part.projectInfo ? n.projectInfoFields(part.projectInfo.fields || []) : [];
-      let mapped = n.infoFields(part.info.concat(projectFields));
+      const headerTitle = part.header && part.header.title ? String(part.header.title).trim() : null;
+      const withTitle = (fields) => (fields.title || !headerTitle ? fields : { ...fields, title: headerTitle });
+      let mapped = withTitle(n.infoFields(part.info.concat(projectFields)));
       let infoStatus = mapped.address ? "ok" : "partial";
       if (!mapped.address) infoErrors.push("work location was not read");
       if (part.related) {
@@ -230,7 +232,7 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
         infoStatus = "partial";
         infoErrors.push(part.projectInfo.error || "project information was not opened");
       }
-      mapped = n.infoFields(part.info.concat(projectFields));
+      mapped = withTitle(n.infoFields(part.info.concat(projectFields)));
       if (mapped.address) {
         const nextErrors = infoErrors.filter((item) => item !== "work location was not read");
         infoErrors.length = 0;
@@ -268,11 +270,22 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
           taskError = [taskError, part.inspections.error || "inspection pages were not all read"].filter(Boolean).join("; ");
         }
       }
+      // Review Status & History belongs to Plan Review. A permit whose Plan Review did not open keeps what was stored.
+      const history = part.reviewHistory;
+      const workflowItems = n.workflowItems(stages);
+      let workflowStatus = expanded ? "ok" : "partial";
+      let workflowError = expanded ? undefined : "workflow stages were not fully expanded";
+      if (history && history.read === true && Array.isArray(history.rows)) {
+        workflowItems.push(...n.reviewHistoryItems(history.rows));
+      } else if (history && history.read === false) {
+        workflowStatus = "partial";
+        workflowError = [workflowError, history.error || "review status and history was not read"].filter(Boolean).join("; ");
+      }
       sections.workflows = {
-        status: expanded ? "ok" : "partial",
+        status: workflowStatus,
         sourceKind: "html",
-        tables: { permit_workflows: n.workflowItems(stages) },
-        error: expanded ? undefined : "workflow stages were not fully expanded",
+        tables: { permit_workflows: workflowItems },
+        error: workflowError,
         raw: { stages: stages.map((s) => s.name) },
       };
       sections.tasks = {

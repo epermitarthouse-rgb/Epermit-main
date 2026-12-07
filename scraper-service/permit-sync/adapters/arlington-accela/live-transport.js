@@ -9,7 +9,7 @@
 
 const {
   parseMyRecords, parseRecordHeader, parseInfoFields, parseProjectInformation, parseProcessingStatus, parseReviewComments,
-  parseEplanDocuments, parseAccelaAttachments, parseRelatedRecords, relatedRecordsConfirmedEmpty, projectInfoFromRelatedDump, parseInspections, inspectionExpected, eplanPageState,
+  parseEplanDocuments, parseReviewHistory, fillCycleDates, COMMENT_ID, parseAccelaAttachments, parseRelatedRecords, relatedRecordsConfirmedEmpty, projectInfoFromRelatedDump, parseInspections, inspectionExpected, eplanPageState,
 } = require("./parse");
 const { parsePortalRecordId } = require("./normalize");
 const { decideRequest } = require("./guard");
@@ -32,6 +32,9 @@ function liftCommentRows(value, depth = 4) {
   }
   return [];
 }
+
+/** Supporting Documents list a Delete control and no Download control on the portal. */
+const SUPPORTING_NO_DOWNLOAD = "Supporting Documents (portal_no_download_control: Delete only, no Download)";
 
 const BASE = "https://aca-prod.accela.com/ARLINGTONCO";
 const RECORDS = `${BASE}/Cap/MyRecordsCap.aspx?TabName=Home&TabList=Home`;
@@ -702,6 +705,18 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       .sort()).catch(() => []);
   }
 
+  /**
+   * The ePlan page keeps several grids in one document (#docset for plan sets, a hidden #RequiredDocuments for
+   * Supporting Documents). Only the tables on screen belong to the folder being read.
+   */
+  async function visibleGridHtml(frame) {
+    return frame.evaluate(() => {
+      const shown = (el) => el.offsetParent !== null && el.getClientRects().length > 0;
+      const tables = [...document.querySelectorAll("table")].filter((table) => shown(table));
+      return tables.filter((table) => !tables.some((other) => other !== table && other.contains(table))).map((table) => table.outerHTML).join("\n");
+    }).catch(() => "");
+  }
+
   async function waitForDocumentGrid(frame, previousIds) {
     const prior = (previousIds || []).join(",");
     await frame.waitForFunction((before) => {
@@ -711,7 +726,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         .map((el) => el.getAttribute("name"))
         .sort()
         .join(",");
-      const settled = /does not have approved plan sets|have been uploaded for this project|no documents/i.test(text);
+      const supportingRows = [...document.querySelectorAll("#RequiredDocuments tbody tr")].some((row) => row.offsetParent !== null && row.querySelector("input.filedelete"));
+      const settled = /does not have approved plan sets|have been uploaded for this project|no documents/i.test(text) || supportingRows;
       if (/Loading\.\.\./.test(text) && !ids) return false;
       if (!before) return Boolean(ids) || settled;
       return ids !== before || (settled && !ids);
@@ -800,7 +816,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     let activated = !label;
     if (label) {
       const before = await downloadIds(frame);
-      const beforeDocs = parseEplanDocuments(await frame.content().catch(() => "")).map((row) => row.plandocid).filter(Boolean).sort().join(",");
+      const beforeDocs = parseEplanDocuments(await visibleGridHtml(frame)).map((row) => row.plandocid || row.deleteId).filter(Boolean).sort().join(",");
       activated = await clickLabel(frame, label);
       if (activated) {
         await waitForDocumentGrid(frame, before);
@@ -810,12 +826,12 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           ? "No supporting documents have been uploaded for this project."
           : "This project does not have approved plan sets.";
         const emptyFolder = await visibleSentence(frame, emptySentence);
-        const afterDocs = parseEplanDocuments(await frame.content().catch(() => "")).map((row) => row.plandocid).filter(Boolean).sort().join(",");
+        const afterDocs = parseEplanDocuments(await visibleGridHtml(frame)).map((row) => row.plandocid || row.deleteId).filter(Boolean).sort().join(",");
         if (/supporting/i.test(label) && !emptyFolder && ((beforeDocs && beforeDocs === afterDocs) || (before.length && sameGrid))) activated = false;
       }
     }
     let html = await frame.content().catch(() => "");
-    let rows = parseEplanDocuments(html);
+    let rows = parseEplanDocuments(await visibleGridHtml(frame));
     const state = eplanPageState(html);
     for (let i = 0; i < 20; i += 1) {
       const handle = await frame.evaluateHandle(() => {
@@ -825,7 +841,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       const clicked = await clickHandle(handle, frame);
       if (!clicked) break;
       html = await frame.content().catch(() => "");
-      const extra = parseEplanDocuments(html);
+      const extra = parseEplanDocuments(await visibleGridHtml(frame));
       if (!extra.length) break;
       rows = rows.concat(extra);
     }
@@ -856,10 +872,57 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       }
       await waitForDocumentGrid(frame, selected === value ? [] : before);
       const html = await frame.content().catch(() => "");
+      const gridHtml = await visibleGridHtml(frame);
       const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || String(i);
-      folders.push({ key: `${parentKey}:${slug}`, name: label, rows: parseEplanDocuments(html), state: eplanPageState(html) });
+      folders.push({ key: `${parentKey}:${slug}`, name: label, rows: parseEplanDocuments(gridHtml), state: eplanPageState(html) });
     }
     return { complete, folders };
+  }
+
+  /**
+   * Review Status & History: the ePlan DataTable #TableHistory. It pages; every page is read, to the last one.
+   * Read only: the tab and the table's Next control are the only things clicked.
+   */
+  async function readReviewHistory(frame) {
+    const opened = await clickLabel(frame, "Review Status & History");
+    if (!opened) return { read: false, rows: [], error: "review status and history was not opened" };
+    const snapshot = () => frame.evaluate(() => {
+      const table = document.querySelector("#TableHistory");
+      return table ? table.outerHTML : "";
+    }).catch(() => "");
+    const deadline = Date.now() + 15000;
+    let html = "";
+    let rows = [];
+    while (Date.now() < deadline) {
+      html = await snapshot();
+      rows = parseReviewHistory(html);
+      if (rows.length || /no data available/i.test(html)) break;
+      await page.waitForTimeout(500);
+    }
+    if (!html) return { read: false, rows: [], error: "review status and history table was not found" };
+    const all = [...rows];
+    let pages = 1;
+    for (; pages < 40; pages += 1) {
+      const next = await frame.evaluateHandle(() => {
+        const a = document.querySelector("#TableHistory_next, #TableHistory_wrapper a.paginate_button.next");
+        return a && a.offsetParent !== null && !/disabled/i.test(a.className || "") ? a : null;
+      }).catch(() => null);
+      if (!next || !next.asElement()) {
+        if (next) await next.dispose().catch(() => {});
+        break;
+      }
+      const before = html;
+      if (!(await clickHandle(next, frame))) return { read: false, rows: fillCycleDates(all), error: "review status and history page was not opened", pages };
+      let changed = false;
+      for (let i = 0; i < 20 && !changed; i += 1) {
+        await page.waitForTimeout(300);
+        html = await snapshot();
+        changed = html !== before;
+      }
+      if (!changed) return { read: false, rows: fillCycleDates(all), error: "review status and history did not move to the next page", pages };
+      all.push(...parseReviewHistory(html));
+    }
+    return { read: true, rows: fillCycleDates(all), pages };
   }
 
   async function readCommentApi(frame, record) {
@@ -877,16 +940,17 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     const list = liftCommentRows(json);
     return list.map((row, index) => {
       const body = String(row.CommentText || row.commentText || row.Comment || row.comment || row.Text || row.text || row.Subject || row.subject || row.Description || row.description || "").replace(/\s+/g, " ").trim();
-      const id = String(row.CommentNumber || row.commentNumber || row.CommentId || row.commentId || row.ID || row.Id || row.id || "");
+      // The portal's own reference (CPHD-PT-1, Z-PT-2, DHS-EH-1); the API pads its text fields with spaces.
+      const id = String(row.CommentID || row.CommentNumber || row.commentNumber || row.CommentId || row.commentId || row.ID || row.Id || row.id || "").trim();
       if ((!body && !/^CB-\d+$/i.test(id)) || /[+{}]|Loading\.\.\./.test(body)) return null;
       return {
         id: id || `comment-${index + 1}`,
-        status: String(row.Status || row.status || "") || null,
+        status: String(row.Status || row.status || "").trim() || null,
         body: body.slice(0, 2000),
-        department: String(row.ReviewGroup || row.reviewGroup || row.Group || row.group || "Review Comments").slice(0, 120),
-        fileName: String(row.Sheet || row.sheet || row.SheetNumber || row.sheetNumber || "").slice(0, 80) || null,
-        reviewedRaw: String(row.CommentDate || row.commentDate || row.Date || row.date || ""),
-        cycle: row.Cycle || row.cycle || null,
+        department: String(row.ReviewGroup || row.reviewGroup || row.Group || row.group || "Review Comments").trim().slice(0, 120),
+        fileName: String(row.Sheet || row.sheet || row.SheetNumber || row.sheetNumber || "").trim().slice(0, 80) || null,
+        reviewedRaw: String(row.CommentDate || row.commentDate || row.Date || row.date || "").trim(),
+        cycle: row.Cycle || row.cycle || row.ReviewCycle || row.reviewCycle || row.CycleNumber || row.cycleNumber || null,
       };
     }).filter(Boolean);
   }
@@ -1075,6 +1139,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
 
     let projectInfo = { read: false, fields: [], error: "project information was not opened" };
     let reviewResultsRead = false;
+    let reviewHistory = null;
     const eplan = await openEplan();
     if (eplan.state === "gateway") {
       complete = false;
@@ -1096,8 +1161,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         : { read: false, fields: [], error: "project information was not opened" };
       folders.push({ key: "eplan", name: "ePlan Review", parent: null, filesCount: null, downloadable: true });
       const stores = [
-        { label: "Plans & Documents", folderKey: "eplan:plans", folderName: "Plans & Documents", parent: "eplan", dateKind: "eplan-grid", children: ["Plan Set Documents", "Supporting Documents"] },
-        { label: "Review Results & Mark-ups", folderKey: "eplan:results", folderName: "Review Results & Mark-ups", parent: "eplan", dateKind: "eplan-grid" },
+        { label: "Plans & Documents", folderKey: "eplan:plans", folderName: "Plans & Documents", parent: "eplan", dateKind: "accela", children: ["Plan Set Documents", "Supporting Documents"] },
+        { label: "Review Results & Mark-ups", folderKey: "eplan:results", folderName: "Review Results & Mark-ups", parent: "eplan", dateKind: "accela" },
         { label: "Approved Documents", folderKey: "eplan:approved", folderName: "Approved Documents", parent: "eplan", dateKind: "eplan-grid" },
       ];
       for (const store of stores) {
@@ -1112,9 +1177,16 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           error = error || "eplan_gateway_timeout";
           continue;
         }
+        const readHistory = async () => {
+          if (store.folderKey !== "eplan:results" || reviewHistory) return;
+          reviewHistory = await readReviewHistory(eplan.frame);
+        };
         if (read.state === "no_approved_sets") {
           folders.push({ key: store.folderKey, name: store.folderName, parent: store.parent, filesCount: 0, downloadable: true });
-          if (store.folderKey === "eplan:results") reviewResultsRead = true;
+          if (store.folderKey === "eplan:results") {
+            reviewResultsRead = true;
+            await readHistory();
+          }
           continue;
         }
         if (store.folderKey === "eplan:results") {
@@ -1139,10 +1211,26 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           complete = false;
           error = error || "an ePlan document-type option was not opened";
         }
+        // Plan Set Documents and Supporting Documents are separate grids, each with its own folder. The store's own
+        // grid is the Plan Set tab, so it is filed only when neither child tab opened.
+        const childReads = [];
+        if (store.children) {
+          for (const child of store.children) {
+            const childRead = await readEplanFolder(eplan.frame, child);
+            if (!childRead.activated) {
+              const present = await labelInFrame(eplan.frame, child);
+              if (!present) continue;
+              complete = false;
+              error = error || `${child} was not opened`;
+              continue;
+            }
+            childReads.push({ name: child, key: `${store.folderKey}:${child.toLowerCase().replace(/[^a-z]+/g, "-")}`, rows: childRead.rows });
+          }
+        }
         folders.push({
           key: store.folderKey, name: store.folderName, parent: store.parent,
-          filesCount: typed && typed.folders.length ? null : read.rows.length,
-          downloadable: read.rows.some((r) => r.downloadable),
+          filesCount: (typed && typed.folders.length) || childReads.length ? null : read.rows.length,
+          downloadable: childReads.length ? childReads.some((c) => c.rows.some((r) => r.downloadable)) : read.rows.some((r) => r.downloadable),
         });
         const seen = new Set();
         const pushRow = (row, index, folderKey, folderName) => {
@@ -1157,6 +1245,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             rawDate: row.rawDate,
             dateKind: /supporting/i.test(folderName) ? "accela" : store.dateKind,
             downloadable: row.downloadable,
+            revision: Number.isInteger(row.revision) ? row.revision : null,
             kind: folderName,
           });
         };
@@ -1165,32 +1254,33 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             folders.push({ key: folder.key, name: folder.name, parent: store.folderKey, filesCount: folder.rows.length, downloadable: folder.rows.some((r) => r.downloadable) });
             folder.rows.forEach((row, index) => pushRow(row, index, folder.key, folder.name));
           }
-        } else {
+        } else if (!childReads.length) {
           read.rows.forEach((row, index) => pushRow(row, index, store.folderKey, store.folderName));
         }
-        if (store.children) {
-          for (const child of store.children) {
-            const childRead = await readEplanFolder(eplan.frame, child);
-            if (!childRead.activated) {
-              const present = await labelInFrame(eplan.frame, child);
-              if (!present) continue;
-              complete = false;
-              error = error || `${child} was not opened`;
-              continue;
-            }
-            const childKey = `${store.folderKey}:${child.toLowerCase().replace(/[^a-z]+/g, "-")}`;
-            folders.push({ key: childKey, name: child, parent: store.folderKey, filesCount: childRead.rows.length, downloadable: childRead.rows.some((r) => r.downloadable) });
-            childRead.rows.forEach((row, index) => {
-              const id = row.plandocid ? `eplan:${row.plandocid}` : `eplan-listed:${childKey}:${index}:${row.name}`;
-              if (documents.some((d) => d.portalFileId === id)) return;
-              documents.push({
-                portalFileId: id, folderKey: childKey, folderName: child, name: row.name, rawDate: row.rawDate,
-                dateKind: /supporting/i.test(child) ? "accela" : "eplan-grid", downloadable: row.downloadable, kind: child,
-              });
+        for (const child of childReads) {
+          folders.push({ key: child.key, name: child.name, parent: store.folderKey, filesCount: child.rows.length, downloadable: child.rows.some((r) => r.downloadable) });
+          child.rows.forEach((row, index) => {
+            // Supporting Documents show Delete only. They are listed, never downloaded.
+            const limited = !row.plandocid && (row.supporting === true || /supporting/i.test(child.name));
+            const id = row.plandocid
+              ? `eplan:${row.plandocid}`
+              : limited && row.deleteId ? `eplan-listed:${child.key}:${row.deleteId}` : `eplan-listed:${child.key}:${index}:${row.name}`;
+            if (documents.some((d) => d.portalFileId === id)) return;
+            documents.push({
+              portalFileId: id, folderKey: child.key, folderName: child.name, name: row.name, rawDate: row.rawDate,
+              dateKind: "accela", downloadable: row.downloadable,
+              revision: Number.isInteger(row.revision) ? row.revision : null,
+              kind: limited ? SUPPORTING_NO_DOWNLOAD : child.name,
             });
-          }
+          });
         }
+        await readHistory();
       }
+    }
+
+    if (!reviewHistory) {
+      if (eplan.state === "unused") reviewHistory = { read: true, rows: [] };
+      else reviewHistory = { read: false, rows: [], error: eplan.state === "open" ? "review status and history was not reached" : `plan review ${eplan.state || "was not opened"}` };
     }
 
     if (!reviews) {
@@ -1215,7 +1305,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
 
     return {
       module: (parsePortalRecordId(record.portal_record_id) || {}).module || null,
-      header, info, workflow, reviews, related, inspections, projectInfo,
+      header, info, workflow, reviews, reviewHistory, related, inspections, projectInfo,
       files: { read: true, complete, documents, folders, expectedDocuments: complete ? documents.length : null, error },
       portal: {
         attachments: attachmentFacts,
@@ -1624,7 +1714,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       const parts = [];
       for (const candidate of [frame, ...frame.childFrames()]) parts.push(await candidate.content().catch(() => ""));
       html = parts.join("\n");
-      if (/CB-\d+/.test(html) || /no comments have been/i.test(html)) return html;
+      if (new RegExp(COMMENT_ID.source).test(html) || /no comments have been/i.test(html)) return html;
       await page.waitForTimeout(400);
     }
     return html;

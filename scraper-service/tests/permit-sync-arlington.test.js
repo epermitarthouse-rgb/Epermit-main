@@ -1805,3 +1805,241 @@ test("a wrong Accela password still fails as an auth failure", async () => {
   assert.equal(classify(err).code, "auth_failed");
   assert.equal(run.state.loads, 1, "a refused password is not retried");
 });
+
+// ---- Arlington fixes A-G: record header, Plan Review folders, dates, duplicates, comment ids, revisions, history ----
+
+const COFO_HEADER = `<div><h1>Record COFO25-00233:</h1><div>Certificate of Occupancy</div><div>Record Status: Awaiting Inspection</div><div>Expiration Date: 05/29/2027</div>
+  <div class="menu">Record Info Payments Conditions 1 Plan Review</div><span>Expired</span></div>`;
+
+test("A: the header reads Awaiting Inspection and the record title, never the Expired text elsewhere on the page", () => {
+  const header = parse.parseRecordHeader(COFO_HEADER);
+  assert.equal(header.permitNumber, "COFO25-00233");
+  assert.equal(header.statusRaw, "Awaiting Inspection");
+  assert.equal(header.title, "Certificate of Occupancy");
+  assert.equal(header.expirationRaw, "05/29/2027");
+  assert.ok(parse.STATUS_PHRASES.includes("Awaiting Inspection"));
+  assert.equal(norm.mapStatus("Awaiting Inspection"), "inspection");
+  assert.notEqual(norm.mapStatus(header.statusRaw), "expired");
+  // A status this list does not know is the portal's own wording, not a phrase found later on the page.
+  assert.equal(parse.parseRecordHeader("<div>Record B2201028: Building Permit Record Status: Ready To Issue Expiration Date: 01/02/2027 Expired</div>").statusRaw, "Ready To Issue");
+  assert.equal(parse.parseRecordHeader("<div>Record CTBO26-01812: Record Status: Issued Awaiting Inspection</div>").statusRaw, "Issued Awaiting Inspection");
+});
+
+test("A: the module and the record title reach the stored header and the permit fields, and menu text is not a description", async () => {
+  const transport = {
+    async listRecords() { return { rows: [], total: 0, pageSize: 10 }; },
+    async readPermit() {
+      return {
+        module: "Zoning",
+        header: parse.parseRecordHeader(COFO_HEADER),
+        info: parse.parseInfoFields(`<div>Work Location</div><div>4834 LANGSTON BLVD, ARLINGTON, VA 22207</div><div>Project Description</div><div>Valuation Calculator</div><div>Payments</div><div>Record Details</div>`),
+        workflow: { recognized: true, expanded: true, stages: [{ name: "Inspection", previouslyActive: false, children: [] }] },
+        reviews: { present: false, rows: [] },
+        files: { read: true, complete: true, folders: [], documents: [] },
+      };
+    },
+  };
+  const { sections } = await createArlingtonAdapter({ transport }).fetchPermit({ portal_record_id: "25REC-00000-0080Q|Zoning", fields: {} });
+  assert.equal(sections.status.raw.header.module, "Zoning");
+  assert.equal(sections.status.fields.status, "inspection");
+  assert.equal(sections.status.fields.title, "Certificate of Occupancy");
+  assert.equal(sections.info.fields.title, "Certificate of Occupancy");
+  assert.equal(sections.info.fields.description, null);
+  assert.equal(parse.MENU_VALUE.test("Valuation Calculator, Payments"), true);
+  assert.equal(parse.MENU_VALUE.test("Conditions 1, Plan Review"), true);
+  assert.equal(parse.MENU_VALUE.test("Install a new rooftop unit"), false);
+  assert.equal(parse.parseInfoFields(`<div>Project Description</div><div>Valuation Calculator</div><div>Payments</div><div>Owner</div><div>ACME LLC</div>`).some((f) => f.label === "Project Description"), false);
+});
+
+function planReviewPage() {
+  const planRows = Array.from({ length: 75 }, (_, i) => `<tr><td></td><td>Sheet ${i + 1}.pdf</td><td>Architectural (CO)</td><td>Certified Parking Plan</td><td></td><td>${i === 0 ? "Rev 2" : "1"}</td><td></td><td><input class="img-button docaction" title="Download" name="${2437108 + i}"></td></tr>`).join("");
+  const supporting = [
+    ["CO_Report_for_TempCOs_on_all_types_20260202_141928.pdf", "Temporary Certificate of Occupancy", "2/2/2026", "30726217"],
+    ["COFO25-00233_Fee Calc.docx", "Document", "3/10/2026", "30921731"],
+    ["CO_Report_for_TempCOs_on_all_types_20260402_061230.pdf", "Temporary Certificate of Occupancy", "4/2/2026", "31041874"],
+    ["CO_Report_for_TempCOs_on_all_types_20260720_170954.pdf", "Temporary Certificate of Occupancy", "7/20/2026", "31668366"],
+    ["CO_Report_for_TempCOs_on_all_types_20260831_162108.pdf", "Temporary Certificate of Occupancy", "8/31/2026", "32052682"],
+    ["CO_Report_for_TempCOs_on_all_types_20261118_065034.pdf", "Temporary Certificate of Occupancy", "11/18/2026", "32487270"],
+  ].map(([n, t, d, id]) => `<tr><td>${n}</td><td>${t}</td><td>${d}</td><td><input class="img-button filedelete" type="image" name="Delete${id}" title="Delete..."></td></tr>`).join("");
+  const plan = `<table id="docset"><thead><tr><th>File Actions</th><th>Name</th><th>Discipline Select a discipline</th><th>Sheet Type</th><th>Description</th><th>Revision</th><th>Upload Status</th><th>Actions</th></tr></thead><tbody>${planRows}</tbody></table>`;
+  const required = `<table id="RequiredDocuments"><thead><tr><th>Name</th><th>Document Type</th><th>Date</th><th>Actions</th></tr></thead><tbody>${supporting}</tbody></table>`;
+  return { plan, required };
+}
+
+test("B: only the visible grid is read, so Plan Set is 75 and the 6 Supporting Documents are Delete-only rows of their own", () => {
+  const { plan, required } = planReviewPage();
+  // Plan Set tab: #RequiredDocuments is in the page but hidden, so the transport passes only #docset.
+  const planSet = parse.parseEplanDocuments(plan);
+  assert.equal(planSet.length, 75);
+  assert.equal(planSet.every((d) => d.downloadable && d.plandocid && !d.supporting), true);
+  // Parsing both tables together is what produced 81; each row says which table it came from.
+  const both = parse.parseEplanDocuments(plan + required);
+  assert.equal(both.length, 81);
+  assert.equal(both.filter((d) => d.table === "docset").length, 75);
+  const supporting = parse.parseEplanDocuments(required);
+  assert.equal(supporting.length, 6);
+  assert.equal(supporting.every((d) => d.supporting === true && d.downloadable === false && d.plandocid === null && /^\d{8}$/.test(d.deleteId)), true);
+  assert.equal(supporting[1].name, "COFO25-00233_Fee Calc.docx");
+  assert.equal(supporting[1].documentType, "Document");
+  assert.equal(supporting[1].rawDate, "3/10/2026");
+  // The portal-limited rows are stored as not downloadable, in their own folder.
+  const built = norm.fileItems({
+    folders: [
+      { key: "eplan:plans:plan-set-documents", name: "Plan Set Documents", parent: "eplan:plans", filesCount: 75, downloadable: true },
+      { key: "eplan:plans:supporting-documents", name: "Supporting Documents", parent: "eplan:plans", filesCount: 6, downloadable: false },
+    ],
+    documents: supporting.map((d) => ({
+      portalFileId: `eplan-listed:eplan:plans:supporting-documents:${d.deleteId}`, folderKey: "eplan:plans:supporting-documents", folderName: "Supporting Documents",
+      name: d.name, rawDate: d.rawDate, dateKind: "accela", downloadable: d.downloadable, kind: "Supporting Documents (portal_no_download_control: Delete only, no Download)",
+    })),
+  });
+  assert.equal(built.documents.length, 6);
+  assert.equal(built.documents.every((d) => d.fields.download_permitted === false && d.fields.folder_name === "Supporting Documents"), true);
+  assert.match(built.documents[0].fields.file_status, /portal_no_download_control/);
+  assert.equal(built.folders.find((f) => f.key === "eplan:plans:supporting-documents").fields.download_permitted, false);
+  assert.equal(built.folders.find((f) => f.key === "eplan:plans:plan-set-documents").fields.files_count, 75);
+});
+
+test("B: the live reader scopes document rows to the visible table and keeps Supporting Documents in a folder of their own", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  assert.match(source, /async function visibleGridHtml\(frame\)/);
+  assert.match(source, /parseEplanDocuments\(await visibleGridHtml\(frame\)\)/);
+  assert.equal(/parseEplanDocuments\(html\)/.test(source), false, "no document parse reads the whole page");
+  assert.match(source, /childReads\.length/);
+  assert.match(source, /SUPPORTING_NO_DOWNLOAD/);
+});
+
+test("C: Accela and Plan Review dates are M/D/YYYY and are never swapped to D/M", () => {
+  assert.equal(accelaDate("4/2/2026"), "2026-04-02");
+  assert.equal(accelaDate("3/10/2026"), "2026-03-10");
+  assert.equal(accelaDate("12/2/2025"), "2025-12-02");
+  assert.equal(accelaDate("04/15/2025"), "2025-04-15");
+  // The same text read as D/M is a different day: the grid-only reader must be named to get that.
+  assert.equal(eplanGridDate("4/2/2026"), "2026-02-04");
+  assert.equal(eplanGridDate("12/31/2026"), "2026-12-31", "a month-31 value can only be M/D");
+  const built = norm.fileItems({
+    folders: [],
+    documents: [
+      { portalFileId: "eplan-listed:a:1", folderKey: "a", folderName: "Supporting Documents", name: "a.pdf", rawDate: "3/10/2026", dateKind: "accela", downloadable: false },
+      { portalFileId: "eplan:2", folderKey: "b", folderName: "Review Results & Mark-ups", name: "Review Results Letter - 12/2/2025", rawDate: "12/2/2025", dateKind: "accela", downloadable: true },
+      { portalFileId: "eplan:3", folderKey: "b", folderName: "Review Results & Mark-ups", name: "Review Results Letter - 4/15/2025", rawDate: "4/15/2025", dateKind: "accela", downloadable: true },
+    ],
+  });
+  assert.deepEqual(built.documents.map((d) => d.fields.uploaded_at), ["2026-03-10", "2025-12-02", "2025-04-15"]);
+  const source = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  assert.equal(/Review Results & Mark-ups", folderKey: "eplan:results", folderName: "Review Results & Mark-ups", parent: "eplan", dateKind: "eplan-grid"/.test(source), false);
+});
+
+test("D: two Review Results with one name and one date stay two stored rows", () => {
+  const html = `<table id="docset"><thead><tr><th>File Actions</th><th>Name</th><th>Document Date</th><th>Download</th></tr></thead><tbody>
+    <tr><td></td><td>Review Results Letter - 4834 LANGSTON BLVD (COFO25-00233) - 4/15/2025</td><td>4/15/2025</td><td><input title="Download" name="2440582"></td></tr>
+    <tr><td></td><td>Review Results Letter - 4834 LANGSTON BLVD (COFO25-00233) - 12/2/2025</td><td>12/2/2025</td><td><input title="Download" name="2638580"></td></tr>
+    <tr><td></td><td>Review Results Letter - 4834 LANGSTON BLVD (COFO25-00233) - 12/2/2025</td><td>12/2/2025</td><td><input title="Download" name="2638581"></td></tr></tbody></table>`;
+  const rows = parse.parseEplanDocuments(html);
+  assert.equal(rows.length, 3);
+  const built = norm.fileItems({
+    folders: [{ key: "eplan:results", name: "Review Results & Mark-ups", parent: "eplan", filesCount: 3, downloadable: true }],
+    documents: rows.map((r) => ({ portalFileId: `eplan:${r.plandocid}`, folderKey: "eplan:results", folderName: "Review Results & Mark-ups", name: r.name, rawDate: r.rawDate, dateKind: "accela", downloadable: r.downloadable })),
+  });
+  assert.equal(built.documents.length, 3);
+  assert.equal(new Set(built.documents.map((d) => d.key)).size, 3);
+  assert.equal(built.documents.filter((d) => d.fields.uploaded_at === "2025-12-02").length, 2);
+  // Accela attachments with one name and one date are keyed by their own event target.
+  const attachments = parse.parseAccelaAttachments(`<table>
+    <tr><td><a href="javascript:__doPostBack('attachmentList$gdvAttachmentList$ctl03$lnkFileName','')">Review Results Letter - 12/2/2025</a></td><td>12/02/2025</td><td>128.99 KB</td></tr>
+    <tr><td><a href="javascript:__doPostBack('attachmentList$gdvAttachmentList$ctl04$lnkFileName','')">Review Results Letter - 12/2/2025</a></td><td>12/02/2025</td><td>128.99 KB</td></tr></table>`);
+  assert.equal(attachments.rows.length, 2);
+  assert.notEqual(attachments.rows[0].eventTarget, attachments.rows[1].eventTarget);
+});
+
+test("E: review comments keep the portal's own ids, cycle and VOID status", async () => {
+  assert.deepEqual(["CPHD-PT-1", "Z-PT-2", "CPHD-PT-6", "DHS-EH-1", "CB-12"].map((id) => parse.COMMENT_ID.exec(`${id} Open`)[1]), ["CPHD-PT-1", "Z-PT-2", "CPHD-PT-6", "DHS-EH-1", "CB-12"]);
+  const html = `<table id="TableComments"><thead><tr><th>ID</th><th>Review Group</th><th>Sheet</th><th>Comment</th><th>Status</th></tr></thead><tbody>
+    <tr><td>CPHD-PT-3</td><td>ISD - Permit Specialist</td><td>Project Comment</td><td>Cycle 2 Please revise</td><td>Open</td></tr>
+    <tr><td>DHS-EH-1</td><td>Environmental Health</td><td>A-101</td><td>Cycle 3 Voided by reviewer</td><td>VOID Open</td></tr></tbody></table>
+    <table id="docset"><tr><td>A-101</td><td>Sheet.pdf</td></tr></table>`;
+  const rows = parse.parseReviewComments(html);
+  assert.deepEqual(rows.map((r) => r.id), ["CPHD-PT-3", "DHS-EH-1"]);
+  assert.deepEqual(rows.map((r) => r.status), ["Open", "VOID"]);
+  const items = norm.reviewItems(rows);
+  assert.deepEqual(items.map((i) => i.key), ["CPHD-PT-3", "DHS-EH-1"]);
+  assert.equal(items[1].fields.status, "VOID");
+  assert.equal(items[0].fields.cycle, 2);
+  assert.equal(items[1].fields.cycle, 3);
+  assert.equal(items[1].fields.comment_type, "DHS-EH-1");
+  assert.equal(norm.reviewItems([{ id: "X-1", status: "VOID Open", body: "b", cycle: "Cycle 2" }])[0].fields.status, "VOID");
+  assert.equal(norm.reviewItems([{ id: "X-1", status: "Resolved", body: "b", cycle: "Cycle 2" }])[0].fields.cycle, 2);
+  const source = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  assert.match(source, /row\.CommentID \|\|/);
+  assert.match(source, /ReviewCycle/);
+});
+
+test("F: the plan set revision label reaches the version field", () => {
+  const { plan } = planReviewPage();
+  const rows = parse.parseEplanDocuments(plan);
+  assert.equal(rows[0].revision, 2, "Rev 2 in the Revision column");
+  assert.equal(rows[1].revision, 1);
+  const labelled = parse.parseEplanDocuments(`<table><tr><td>Plans.pdf</td><td>Rev 3</td><td><input title="Download" name="2437109"></td></tr></table>`);
+  assert.equal(labelled[0].revision, 3);
+  assert.equal(parse.parseEplanDocuments(`<table><tr><td>Plans.pdf</td><td><input title="Download" name="2437109"></td></tr></table>`)[0].revision, null);
+  const built = norm.fileItems({ folders: [], documents: [{ portalFileId: "eplan:2437108", folderKey: "p", folderName: "Plan Set Documents", name: "Sheet 1.pdf", downloadable: true, revision: rows[0].revision }] });
+  assert.equal(built.documents[0].fields.version, 2);
+});
+
+test("G: Review Status & History keeps every cycle row, reads the dates M/D and stores it as workflow rows", async () => {
+  const page1 = `<table id="TableHistory"><thead><tr><th>Review Cycle #</th><th>Review Group</th><th>Decision</th></tr></thead><tbody>
+    <tr><td colspan="3">Review Cycle 2: 12/30/2025 - 1/5/2026 (Complete)</td></tr>
+    <tr><td>2</td><td>Zoning Permit Tech</td><td>Accepted</td></tr>
+    <tr><td>2</td><td>Zoning Permit Tech</td><td>Accepted</td></tr>
+    <tr><td colspan="3">Review Cycle 1: 12/23/2025 - 12/29/2025 (Complete)</td></tr>
+    <tr><td>1</td><td>ISD - Permit Specialist: Intake</td><td>Accepted</td></tr>
+    <tr><td>1</td><td>Zoning - Permit Specialist: Intake</td><td>Accepted</td></tr></tbody></table>`;
+  const rows = parse.parseReviewHistory(page1);
+  assert.equal(rows.length, 4);
+  assert.deepEqual(rows.map((r) => r.cycle), [2, 2, 1, 1]);
+  assert.equal(rows[0].startRaw, "12/30/2025");
+  assert.equal(rows[0].endRaw, "1/5/2026");
+  assert.equal(rows[0].cycleStatus, "Complete");
+  assert.equal(parse.parseReviewHistory(`<table id="TableHistory"><tr><td>Loading...</td></tr></table>`).length, 0);
+  // A later page continues a cycle whose heading was on the page before.
+  const page2 = parse.parseReviewHistory(`<table id="TableHistory"><tr><td>3</td><td>Fire Prevention</td><td>Revisions Required</td></tr></table>`);
+  assert.equal(page2[0].startRaw, null);
+  const merged = parse.fillCycleDates([...parse.parseReviewHistory(`<table id="TableHistory"><tr><td>Review Cycle 3: 1/6/2026 - 1/9/2026 (Complete)</td></tr><tr><td>3</td><td>Building</td><td>Accepted</td></tr></table>`), ...page2]);
+  assert.equal(merged[1].startRaw, "1/6/2026");
+
+  const items = norm.reviewHistoryItems(rows);
+  assert.equal(items.length, 4);
+  assert.equal(new Set(items.map((i) => i.key)).size, 4, "two identical rows are two rows");
+  assert.equal(items[0].fields.subtype, "Review Status & History");
+  assert.equal(items[0].fields.state, "Accepted");
+  assert.equal(items[0].fields.version_num, 2);
+  assert.equal(items[0].fields.started_at, "2025-12-30");
+  assert.equal(items[0].fields.completed_at, "2026-01-05");
+
+  const make = (reviewHistory) => createArlingtonAdapter({
+    transport: {
+      async listRecords() { return { rows: [], total: 0, pageSize: 10 }; },
+      async readPermit() {
+        return {
+          module: "Zoning", header: { statusRaw: "Issued" }, info: [],
+          workflow: { recognized: true, expanded: true, stages: [{ name: "Plan Review", previouslyActive: false, children: [] }] },
+          reviews: { present: false, rows: [] }, reviewHistory,
+          files: { read: true, complete: true, folders: [], documents: [] },
+        };
+      },
+    },
+  }).fetchPermit({ portal_record_id: "25REC-00000-0080Q|Zoning", fields: {} });
+  const read = (await make({ read: true, rows })).sections.workflows;
+  assert.equal(read.status, "ok");
+  assert.equal(read.tables.permit_workflows.length, 1 + 4);
+  // Plan Review that did not open keeps what is stored: the section is partial and its rows are not removed.
+  const missed = (await make({ read: false, rows: [], error: "plan review gateway" })).sections.workflows;
+  assert.equal(missed.status, "partial");
+  assert.match(missed.error, /plan review gateway/);
+  assert.equal(missed.tables.permit_workflows.length, 1);
+  // A read that says nothing about history (an older transport) changes nothing.
+  assert.equal((await make(undefined)).sections.workflows.status, "ok");
+  const source = fs.readFileSync(path.join(__dirname, "../permit-sync/adapters/arlington-accela/live-transport.js"), "utf8");
+  assert.match(source, /async function readReviewHistory\(frame\)/);
+  assert.match(source, /TableHistory_next/);
+});

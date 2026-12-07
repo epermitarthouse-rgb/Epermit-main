@@ -4,8 +4,11 @@
  * Arlington uses more than one calendar order. Callers name the field's order.
  * A shared parser would swap Accela dates and ePlan grid dates.
  *
- *   accelaDate     MM/DD/YYYY  record headers, attachments, supporting-document dates
- *   eplanGridDate  DD/MM/YYYY  ePlan grid create dates and approved-document dates
+ *   accelaDate     M/D/YYYY    record headers, attachments, supporting-document dates, plan review lists
+ *   eplanGridDate  DD/MM/YYYY  approved-document dates only; a value that cannot be a day first is read as M/D
+ *
+ * Accela and the Plan Review tables show US dates: 4/2/2026 is April 2, 3/10/2026 is March 10 and
+ * 12/2/2025 is December 2. A date is never swapped to D/M unless the caller names the ePlan grid.
  *
  * 12/31/9999 and 31/12/9999 are empty due dates, not a real deadline.
  */
@@ -42,6 +45,8 @@ function eplanGridDate(value) {
   if (!s || PLACEHOLDER.test(s)) return null;
   const m = SLASH.exec(s);
   if (!m) return null;
+  // 12/31/2026 cannot be day 12 of month 31, so the grid printed it M/D.
+  if (Number(m[2]) > 12 && Number(m[1]) <= 12) return iso(m[3], m[1], m[2]);
   return iso(m[3], m[2], m[1]);
 }
 
