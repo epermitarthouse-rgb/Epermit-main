@@ -4,6 +4,7 @@
  * Discovery already stored on a job is reused. My Records is not opened again
  * unless that discovery is missing or was incomplete.
  * A cooldown timestamp refuses a new browser session until it has passed.
+ * Each Cloudflare challenge in a row lengthens the next cooldown (2 h, 4 h, then 8 h).
  */
 
 function recordsNavigation({ url, moduleOpen } = {}) {
@@ -148,7 +149,54 @@ async function loadLatestCooldown(supabase, credentialId) {
   }
 }
 
+/** Cooldown after the 1st, 2nd and 3rd-or-later Cloudflare challenge in a row: 2 h, 4 h, then 8 h. */
+const CHALLENGE_COOLDOWN_SECONDS = Object.freeze([7200, 14400, 28800]);
+
+function challengeCooldownSeconds(strike) {
+  const n = Math.max(1, Math.floor(Number(strike) || 1));
+  return CHALLENGE_COOLDOWN_SECONDS[Math.min(n, CHALLENGE_COOLDOWN_SECONDS.length) - 1];
+}
+
+const FINISHED_OK = new Set(["completed", "completed_with_warnings"]);
+
+/**
+ * Cloudflare challenges in a row before this attempt: this job's own count from its earlier attempts, or else the
+ * newest recent job of the credential that recorded one. A job that finished after it ends the streak. A job that
+ * was rate limited before challenges were counted counts as one.
+ */
+function challengeStreak(job, rows) {
+  const own = Number(job && job.checkpoint && job.checkpoint.portal_challenge_strikes) || 0;
+  let prior = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || (job && row.id && row.id === job.id)) continue;
+    if (FINISHED_OK.has(row.status)) break;
+    const n = Number(row.checkpoint && row.checkpoint.portal_challenge_strikes) || 0;
+    if (n > 0) { prior = n; break; }
+    if (row.error_code === "rate_limited") { prior = 1; break; }
+  }
+  return Math.max(own, prior);
+}
+
+/** challengeStreak over the credential's 8 most recent jobs. Unreadable = this job's own count. */
+async function loadChallengeStreak(supabase, job) {
+  const credentialId = job && job.credential_id;
+  if (!supabase || !credentialId || typeof supabase.from !== "function") return challengeStreak(job, []);
+  try {
+    let query = supabase.from("permit_sync_jobs").select("id, status, error_code, checkpoint, updated_at").eq("credential_id", credentialId);
+    if (query && typeof query.order === "function") query = query.order("updated_at", { ascending: false });
+    if (query && typeof query.limit === "function") query = query.limit(8);
+    const res = await query;
+    return challengeStreak(job, res && Array.isArray(res.data) ? res.data : []);
+  } catch (_) {
+    return challengeStreak(job, []);
+  }
+}
+
 module.exports = {
+  CHALLENGE_COOLDOWN_SECONDS,
+  challengeCooldownSeconds,
+  challengeStreak,
+  loadChallengeStreak,
   loadLatestCooldown,
   recordsNavigation,
   discoveryFromCheckpoint,

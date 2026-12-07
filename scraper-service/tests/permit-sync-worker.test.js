@@ -87,6 +87,46 @@ test("Arlington-only discovery metrics: a non-Arlington adapter keeps its origin
   assert.equal(Object.prototype.hasOwnProperty.call(events[0].data || {}, "reasons"), false);
 });
 
+test("Arlington-only challenge: the job waits out the long cooldown in retry_wait with its streak and detail; other adapters are untouched", async () => {
+  const { runJob } = require("../permit-sync/core/worker");
+  const { RateLimitedError } = require("../permit-sync/core/errors");
+  const challenged = () => {
+    const err = new RateLimitedError("Cloudflare rate limited the portal session (title check on https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx; next try in 2 h)", 7200);
+    err.challenge = { check: "title", url: "https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx", title: "Just a moment...", http_status: 403, frames: [], replica: "r1", strike: 1, cooldown_seconds: 7200 };
+    return err;
+  };
+  const run = async (adapterKey) => {
+    const { h, rpc, enqueue, jobRow } = await setup();
+    await enqueue();
+    const job = await rpc.claim("w1", 300);
+    const r = await runJob({ job: { ...job, adapter_key: adapterKey }, rpc, workerId: "w1", openAdapter: async () => { throw challenged(); } });
+    const row = await jobRow();
+    const waitS = (await h.db.query(`SELECT extract(epoch FROM next_attempt_at - now())::int AS s FROM permit_sync_jobs WHERE id = $1`, [job.id])).rows[0].s;
+    const events = (await h.db.query(`SELECT code, data FROM permit_sync_events WHERE job_id = $1 AND code = 'portal_challenge'`, [job.id])).rows;
+    return { r, row, waitS, events };
+  };
+
+  const arl = await run("arlington-accela");
+  assert.equal(arl.r.code, "rate_limited");
+  assert.equal(arl.row.status, "retry_wait", "a job cooling down for hours is not failed early");
+  assert.ok(arl.row.attempt_count < arl.row.max_attempts);
+  assert.ok(arl.waitS > 7100 && arl.waitS <= 7200, `next attempt about 2 h out (was ${arl.waitS} s)`);
+  assert.equal(arl.row.checkpoint.portal_challenge_strikes, 1);
+  const cooldownS = (Date.parse(arl.row.checkpoint.portal_cooldown_until) - Date.now()) / 1000;
+  assert.ok(cooldownS > 7100 && cooldownS <= 7200);
+  assert.equal(arl.r.metrics.portal_challenge.check, "title");
+  assert.equal(arl.events.length, 1);
+  assert.equal(arl.events[0].data.check, "title");
+  assert.equal(arl.events[0].data.http_status, 403);
+
+  const dc = await run("dc-projectdox");
+  assert.equal(dc.row.status, "retry_wait");
+  assert.equal(dc.row.checkpoint.portal_challenge_strikes, undefined);
+  assert.equal(dc.row.checkpoint.portal_cooldown_until, undefined);
+  assert.equal(dc.r.metrics.portal_challenge, undefined);
+  assert.equal(dc.events.length, 0);
+});
+
 test("crash mid-run: a new worker resumes from the checkpoint without duplicates", async () => {
   const { h, rpc, enqueue, jobRow } = await setup();
   await enqueue();

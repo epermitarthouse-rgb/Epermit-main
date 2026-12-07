@@ -18,8 +18,22 @@ const { streamHttpToFile } = require("./stream");
 const { classifyPortalBody, isLoginPage, attachmentPostUrl, attachmentListState, attachmentFrameAccepted, browserActionable } = require("./content");
 const fs = require("node:fs");
 const { AuthError, PortalChangedError, RateLimitedError, SafetyViolationError, SessionEndedError, TransientError } = require("../../core/errors");
-const { challengeText, createAdaptivePace, limitFromStatus } = require("./pace");
-const { recordsNavigation } = require("./resume");
+const { challengeMatch, createAdaptivePace, limitFromStatus } = require("./pace");
+const { recordsNavigation, challengeCooldownSeconds } = require("./resume");
+
+const CHALLENGE_URL = /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i;
+const CHALLENGE_FRAME = /challenges\.cloudflare\.com|cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i;
+
+/** Address without query or fragment. `opaque` cuts long id-like path segments (challenge frames carry them). */
+function bareUrl(raw, { opaque = false } = {}) {
+  try {
+    const u = new URL(String(raw || ""));
+    const pathname = opaque ? u.pathname.split("/").map((s) => (s.length >= 16 && /\d/.test(s) ? "~" : s)).join("/") : u.pathname;
+    return `${u.origin}${pathname}`.slice(0, 200);
+  } catch (_) {
+    return "unknown";
+  }
+}
 
 function liftCommentRows(value, depth = 4) {
   if (depth < 0 || value == null) return [];
@@ -181,7 +195,11 @@ async function expandProcessingStages(page, { paced = (action) => action() } = {
   return false;
 }
 
-async function createArlingtonLiveTransport({ launchContext, username, password, loginUrl = null, log = () => {}, env = process.env }) {
+/**
+ * `challengeStrikes`: Cloudflare challenges in a row before this session (resume.js loadChallengeStreak); a challenge
+ * in this session sets the next cooldown from it. `random` jitters the pause before a record link is clicked.
+ */
+async function createArlingtonLiveTransport({ launchContext, username, password, loginUrl = null, log = () => {}, env = process.env, challengeStrikes = 0, random = Math.random }) {
   if (!launchContext) throw new Error("launchContext is required");
   const launched = await launchContext();
   const page = await launched.context.newPage();
@@ -191,8 +209,13 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
   });
   log({ code: "pace", min_interval_ms: pace.interval() });
   const prepareTimeoutMs = readMs(env, "PERMIT_SYNC_ARLINGTON_EPLAN_PREPARE_TIMEOUT_MS", PREPARE_TIMEOUT_MS);
+  let lastNavigationStatus = null;
   page.on("response", (res) => {
     try {
+      const req = res.request();
+      if (req.resourceType() === "document" && (typeof page.mainFrame !== "function" || req.frame() === page.mainFrame())) {
+        lastNavigationStatus = res.status();
+      }
       const hit = limitFromStatus({
         status: res.status(),
         resourceType: res.request().resourceType(),
@@ -218,10 +241,50 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
   let downloading = false;
   let focused = null;
 
-  function holdLimit(retryAfterSeconds = 1800) {
-    const err = pace.held() || new RateLimitedError("Cloudflare rate limited the portal session", retryAfterSeconds);
+  /**
+   * Stops the session on a Cloudflare challenge. The error's `challenge` says which check tripped (url, title, body
+   * or frame), the page address without its query, the title, the last navigation status, any challenge frames,
+   * the replica, and this challenge's place in the streak with its cooldown. No cookie, token or credential is read.
+   */
+  async function holdLimit(check, { matched = null, source = null } = {}) {
+    if (pace.held()) return pace.held();
+    const strike = (Number(challengeStrikes) || 0) + 1;
+    const cooldown = challengeCooldownSeconds(strike);
+    const title = String(await page.title().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 120);
+    let frames = [];
+    try {
+      frames = page.frames().map((f) => f.url()).filter((u) => CHALLENGE_FRAME.test(u)).map((u) => bareUrl(u, { opaque: true })).slice(0, 5);
+    } catch (_) { frames = []; }
+    const challenge = {
+      check,
+      url: bareUrl(page.url()),
+      title,
+      http_status: lastNavigationStatus,
+      frames,
+      replica: String(env.RAILWAY_REPLICA_ID || "").slice(0, 120) || null,
+      strike,
+      cooldown_seconds: cooldown,
+      ...(matched ? { matched } : {}),
+      ...(source ? { source } : {}),
+    };
+    if (pace.held()) return pace.held();
+    const err = new RateLimitedError(`Cloudflare rate limited the portal session (${check} check on ${challenge.url}; next try in ${cooldown / 3600} h)`, cooldown);
+    err.challenge = challenge;
     pace.hold(err);
+    log({ code: "portal_challenge", ...challenge });
     return err;
+  }
+
+  /** A challenge address, then a challenge title, on the page itself (the login page checks both). */
+  async function pageChallenge() {
+    if (CHALLENGE_URL.test(page.url())) return holdLimit("url");
+    const matched = challengeMatch(await page.title().catch(() => ""));
+    return matched ? holdLimit("title", { matched }) : null;
+  }
+
+  async function bodyChallenge(body, source) {
+    const matched = challengeMatch(body);
+    return matched ? holdLimit("body", { matched, source }) : null;
   }
 
   async function assertSession({ allowLogin = false } = {}) {
@@ -232,10 +295,10 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       try { url = ctx.url(); } catch (_) { url = ""; }
       if (ctx === page && !allowLogin && /Login\.aspx/i.test(url)) throw new SessionEndedError("Accela session ended");
       if (ctx === page && /Error\.aspx/i.test(url)) throw new PortalChangedError("Accela opened an error page");
-      if (/cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(url)) throw holdLimit(1800);
+      if (CHALLENGE_URL.test(url)) throw await holdLimit(ctx === page ? "url" : "frame");
     }
-    const title = await page.title().catch(() => "");
-    if (challengeText(title)) throw holdLimit(1800);
+    const matched = challengeMatch(await page.title().catch(() => ""));
+    if (matched) throw await holdLimit("title", { matched });
   }
 
   async function paced(action, { allowLogin = false } = {}) {
@@ -276,8 +339,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         try {
           await page.goto(entry, { waitUntil: "commit", timeout: 90000 });
         } catch (err) {
-          const title = await page.title().catch(() => "");
-          if (challengeText(title) || /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(page.url())) throw holdLimit(1800);
+          const hold = await pageChallenge();
+          if (hold) throw hold;
           throw err;
         }
       }, { allowLogin: true });
@@ -294,8 +357,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         if (!form && Date.now() < deadline) await page.waitForTimeout(400);
       } while (!form && Date.now() < deadline);
       if (form) break;
-      const title = await page.title().catch(() => "");
-      if (challengeText(title) || /cdn-cgi\/challenge|\/cdn-cgi\/l\/chk/i.test(page.url())) throw holdLimit(1800);
+      const hold = await pageChallenge();
+      if (hold) throw hold;
       const where = await pageLabel();
       log({ code: "login_form_missing", attempt, of: attempts, url: where.url, title: where.title });
       if (attempt === attempts) {
@@ -477,7 +540,16 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     return page.evaluate((wanted) => (document.body ? document.body.innerText || "" : "").includes(wanted), number).catch(() => false);
   }
 
-  async function clickRecordInModule(moduleName, number) {
+  /** A 2-4 s jittered pause before a record link is clicked, as a person reading the list would take. */
+  async function readingPause() {
+    const min = readMs(env, "PERMIT_SYNC_ARLINGTON_OPEN_PAUSE_MIN_MS", 2000);
+    const max = Math.max(min, readMs(env, "PERMIT_SYNC_ARLINGTON_OPEN_PAUSE_MAX_MS", 4000));
+    const ms = Math.min(max, min + Math.floor(random() * (max - min + 1)));
+    if (ms > 0) await page.waitForTimeout(ms);
+    return ms;
+  }
+
+  async function clickRecordInModule(moduleName, number, { pause = false } = {}) {
     const handle = await page.evaluateHandle(new Function("arg", `${sectionScript()}
       const found = section(arg.module);
       const root = found && found.box ? found.box : null;
@@ -489,41 +561,69 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         return text === arg.number && /CapDetail\\.aspx/i.test(href) && !/queryproject|logout|signout/i.test(href) && box.width > 0 && box.height > 0;
       }) || null;
     `), { module: moduleName, number });
+    if (pause && handle && typeof handle.asElement === "function" && handle.asElement()) await readingPause();
     return clickHandle(handle);
   }
 
-  /** Direct record URL first. A page that is not that cap is opened from its own Building or Zoning section. */
+  /** Opens the record from its own Building or Zoning list on My Records (up to 12 pages). */
+  async function openFromList(record, parsed, number, { pause = false } = {}) {
+    const first = await firstRecordsPage(parsed.module);
+    const pageSize = first.pageSize || 10;
+    const pages = Math.max(1, Math.ceil((first.total || 0) / pageSize));
+    for (let pageNo = 1; pageNo <= pages && pageNo <= 12; pageNo += 1) {
+      if (pageNo > 1) await listRecords(parsed.module, pageNo);
+      const opened = await clickRecordInModule(parsed.module, number, { pause });
+      if (opened && await recordIsOpen(record)) return true;
+    }
+    return false;
+  }
+
+  async function openDirect(record, id, number) {
+    await paced(() => page.goto(capUrl(id), { waitUntil: "domcontentloaded", timeout: 45000 }));
+    if (number) {
+      await page.waitForFunction((wanted) => (document.body ? document.body.innerText || "" : "").includes(wanted), number, { timeout: 8000 }).catch(() => null);
+    }
+    return recordIsOpen(record);
+  }
+
+  const SESSION_STOPS = new Set(["session_ended", "safety_violation", "rate_limited", "auth_failed"]);
+  let recordsOpened = 0;
+
+  /**
+   * The first record of a session is opened by clicking its number on My Records after a short pause, as the portal
+   * user does; its direct URL is the fallback when the list link is not found. Later records try the direct URL
+   * first and then their list. A lost session, a guard refusal or a rate limit still ends the run.
+   */
   async function focusRecord(record) {
     const id = record && (record.portal_record_id || record);
     if (focused === id && await recordIsOpen(record)) {
       await assertSession();
       return;
     }
-    await paced(() => page.goto(capUrl(id), { waitUntil: "domcontentloaded", timeout: 45000 }));
     const number = recordNumber(record);
-    if (number) {
-      await page.waitForFunction((wanted) => (document.body ? document.body.innerText || "" : "").includes(wanted), number, { timeout: 8000 }).catch(() => null);
-    }
-    if (await recordIsOpen(record)) {
-      focused = id;
-      await assertSession();
-      return;
-    }
     const parsed = parsePortalRecordId(id);
-    if (parsed && number) {
-      const first = await firstRecordsPage(parsed.module);
-      const pageSize = first.pageSize || 10;
-      const pages = Math.max(1, Math.ceil((first.total || 0) / pageSize));
-      for (let pageNo = 1; pageNo <= pages && pageNo <= 12; pageNo += 1) {
-        if (pageNo > 1) await listRecords(parsed.module, pageNo);
-        const opened = await clickRecordInModule(parsed.module, number);
-        if (opened && await recordIsOpen(record)) {
-          focused = id;
-          await assertSession();
-          return;
-        }
+    const opened = async () => {
+      focused = id;
+      recordsOpened += 1;
+      await assertSession();
+    };
+    if (recordsOpened === 0 && parsed && number) {
+      let listError = null;
+      try {
+        // A fresh My Records: after discovery the list may still show a later page.
+        if (/MyRecordsCap\.aspx/i.test(page.url())) await paced(() => page.goto(RECORDS, { waitUntil: "domcontentloaded", timeout: 45000 }));
+        if (await openFromList(record, parsed, number, { pause: true })) return opened();
+      } catch (err) {
+        if (SESSION_STOPS.has(err && err.code)) throw err;
+        listError = err;
       }
+      log({ code: "record_list_fallback", reason: listError ? String(listError.message || "").slice(0, 120) : "list link not found" });
+      if (await openDirect(record, id, number)) return opened();
+      if (listError instanceof PortalChangedError) throw listError;
+      throw new PortalChangedError("the record did not open from its module list");
     }
+    if (await openDirect(record, id, number)) return opened();
+    if (parsed && number && await openFromList(record, parsed, number)) return opened();
     throw new PortalChangedError("the record did not open from its module list");
   }
 
@@ -934,7 +1034,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     const res = await paced(() => page.request.get(url, { timeout: 45000 })).catch(() => null);
     if (!res || res.status() !== 200) return [];
     const text = await res.text().catch(() => "");
-    if (challengeText(text)) throw holdLimit(1800);
+    const hold = await bodyChallenge(text, "comment_api");
+    if (hold) throw hold;
     let json = null;
     try { json = JSON.parse(text); } catch (_) { return []; }
     const list = liftCommentRows(json);
@@ -1522,7 +1623,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
                 throw hit;
               }
               const text = await res.text();
-              if (challengeText(text)) throw holdLimit(1800);
+              const hold = await bodyChallenge(text, "eplan_prepare");
+              if (hold) throw hold;
               let json = null;
               try { json = JSON.parse(text); } catch (_) { json = null; }
               return { status: res.status(), json };
@@ -1535,7 +1637,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
                 dest: getOpts && getOpts.dest,
                 signal: opts.signal,
               });
-              if (challengeText(streamed.header)) throw holdLimit(1800);
+              const hold = await bodyChallenge(streamed.header, "eplan_stream");
+              if (hold) throw hold;
               return streamed;
             },
           };
@@ -1632,7 +1735,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           fs.closeSync(fd);
           const size = fs.statSync(opts.dest).size;
           const bytes = header.subarray(0, read);
-          if (challengeText(bytes)) throw holdLimit(1800);
+          const hold = await bodyChallenge(bytes, "accela_attachment");
+          if (hold) throw hold;
           if (isLoginPage(bytes)) throw new SessionEndedError("Accela session ended");
           const checked = classifyPortalBody({
             header: bytes, size, contentType: responseType || "application/octet-stream",

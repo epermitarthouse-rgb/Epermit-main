@@ -46,9 +46,15 @@ function createAdaptivePace({
   };
 }
 
-function challengeText(value) {
+/** The challenge phrase found in a title or body (lower case), or null. */
+function challengeMatch(value) {
   const text = Buffer.isBuffer(value) ? value.toString("utf8", 0, 512) : String(value || "");
-  return /just a moment|attention required|cloudflare|rate limited|error 1015|sorry, you have been blocked|you are being rate limited/i.test(text);
+  const hit = /just a moment|attention required|cloudflare|rate limited|error 1015|sorry, you have been blocked|you are being rate limited/i.exec(text);
+  return hit ? hit[0].toLowerCase() : null;
+}
+
+function challengeText(value) {
+  return challengeMatch(value) !== null;
 }
 
 /**
@@ -66,4 +72,4 @@ function limitFromStatus({ status, resourceType, retryAfter, url } = {}) {
   return new RateLimitedError("portal rate limited the session", Number.isFinite(ra) && ra > 0 ? ra : 1800);
 }
 
-module.exports = { createAdaptivePace, challengeText, limitFromStatus };
+module.exports = { createAdaptivePace, challengeText, challengeMatch, limitFromStatus };

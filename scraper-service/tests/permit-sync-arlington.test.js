@@ -2043,3 +2043,206 @@ test("G: Review Status & History keeps every cycle row, reads the dates M/D and 
   assert.match(source, /async function readReviewHistory\(frame\)/);
   assert.match(source, /TableHistory_next/);
 });
+
+// ---- Cloudflare challenge: diagnostics, escalating cooldown, first record opened from My Records ----
+
+const CF_RECORD = { portal_record_id: "22BG2-00000-01J2X|Building", fields: { permit_number: "B2201029" } };
+const CF_RECORD_2 = { portal_record_id: "22BG2-00000-01J3Y|Building", fields: { permit_number: "B2201030" } };
+const CF_LIST_HTML = `<div>Showing 1-2 of 2</div><table>
+  <tr><td><a href="/ARLINGTONCO/Cap/CapDetail.aspx?Module=Building&capID1=22BG2&capID2=00000&capID3=01J2X">B2201029</a></td><td>Issued</td></tr>
+  <tr><td><a href="/ARLINGTONCO/Cap/CapDetail.aspx?Module=Building&capID1=22BG2&capID2=00000&capID3=01J3Y">B2201030</a></td><td>Issued</td></tr>
+</table>`;
+
+/**
+ * A Playwright page stand-in for login, My Records and a record page. `linkFound` = the record number link is on
+ * the list; `title(url)` = the page title; `frames` = child frame addresses; `status` = document response status.
+ */
+function recordFlowPage({ linkFound = true, title = () => "Record", frames = () => [], status = 200, env = {}, challengeStrikes = 0, random } = {}) {
+  const { capUrl } = require("../permit-sync/adapters/arlington-accela/live-transport");
+  const state = { url: "about:blank", gotos: [], clicks: [], waits: [], logs: [], open: false, onResponse: null };
+  const mainFrame = { url: () => state.url };
+  const respond = (url) => {
+    if (state.onResponse) state.onResponse({ status: () => status, url: () => url, headers: () => ({}), request: () => ({ resourceType: () => "document", frame: () => mainFrame }) });
+  };
+  const page = {
+    on(name, fn) { if (name === "response") state.onResponse = fn; },
+    async route() {},
+    mainFrame: () => mainFrame,
+    async title() { return title(state.url); },
+    frames() { return [mainFrame, ...frames(state.url).map((u) => ({ url: () => u }))]; },
+    url() { return state.url; },
+    async goto(url) {
+      state.url = url;
+      state.gotos.push(url);
+      state.open = /CapDetail\.aspx/.test(url);
+      respond(url);
+    },
+    locator() {
+      return { first: () => ({ count: async () => 1, fill: async () => {}, click: async () => { state.url = "https://aca-prod.accela.com/ARLINGTONCO/Dashboard.aspx"; } }) };
+    },
+    async waitForURL() {}, async waitForNavigation() {},
+    async waitForTimeout(ms) { state.waits.push(ms); },
+    async waitForFunction() { return true; },
+    async evaluate(fn) {
+      const src = String(fn);
+      if (src.includes('return "missing"')) return "open";
+      if (src.includes("innerHTML")) return CF_LIST_HTML;
+      if (src.includes("includes(wanted)")) return state.open;
+      if (src.includes("function section")) return false;
+      if (src.includes("gdvPermitList")) return true;
+      return false;
+    },
+    async evaluateHandle(fn, arg) {
+      const link = {
+        async scrollIntoViewIfNeeded() {},
+        async click() {
+          state.clicks.push(arg.number);
+          const rec = [CF_RECORD, CF_RECORD_2].find((r) => r.fields.permit_number === arg.number);
+          state.url = capUrl(rec.portal_record_id);
+          state.open = true;
+          respond(state.url);
+        },
+        async dispose() {},
+      };
+      return { asElement: () => (linkFound ? link : null), async dispose() {} };
+    },
+  };
+  const transport = createArlingtonLiveTransport({
+    launchContext: async () => ({ context: { newPage: async () => page, cookies: async () => [] }, close: async () => {} }),
+    username: "acct-user", password: "pw-secret",
+    log: (event) => state.logs.push(event),
+    env: { PERMIT_SYNC_ARLINGTON_MIN_INTERVAL_MS: "0", PERMIT_SYNC_ARLINGTON_MAX_INTERVAL_MS: "0", ...env },
+    challengeStrikes,
+    ...(random ? { random } : {}),
+  });
+  return { transport, state };
+}
+
+test("challenge cooldown escalates 2 h, 4 h, then 8 h, and the streak comes from this job or the newest recent job", async () => {
+  const { challengeCooldownSeconds, challengeStreak, loadChallengeStreak, CHALLENGE_COOLDOWN_SECONDS } = require("../permit-sync/adapters/arlington-accela/resume");
+  assert.deepEqual([...CHALLENGE_COOLDOWN_SECONDS], [7200, 14400, 28800]);
+  assert.deepEqual([1, 2, 3, 4, 9].map(challengeCooldownSeconds), [7200, 14400, 28800, 28800, 28800]);
+  assert.equal(challengeCooldownSeconds(0), 7200);
+
+  const job = { id: "j-now", credential_id: "c1", checkpoint: {} };
+  assert.equal(challengeStreak(job, []), 0, "no challenge on record");
+  assert.equal(challengeStreak({ ...job, checkpoint: { portal_challenge_strikes: 2 } }, []), 2, "this job's own earlier attempts");
+  assert.equal(challengeStreak(job, [
+    { id: "j-now", status: "running", checkpoint: {} },
+    { id: "j-old", status: "failed", error_code: "rate_limited", checkpoint: { portal_challenge_strikes: 3 } },
+  ]), 3, "the newest earlier job that recorded a streak");
+  assert.equal(challengeStreak(job, [
+    { id: "j-ok", status: "completed_with_warnings", checkpoint: { portal_challenge_strikes: 1 } },
+    { id: "j-old", status: "failed", error_code: "rate_limited", checkpoint: { portal_challenge_strikes: 3 } },
+  ]), 0, "a job that finished after the challenges ends the streak");
+  assert.equal(challengeStreak(job, [{ id: "j-legacy", status: "failed", error_code: "rate_limited", checkpoint: { portal_cooldown_until: "2026-12-07T23:00:00Z" } }]), 1,
+    "a rate-limited job from before challenges were counted counts as one");
+  assert.equal(challengeStreak(job, [{ id: "j-auth", status: "failed", error_code: "auth_failed", checkpoint: {} }]), 0);
+
+  const rows = [{ id: "j-old", status: "failed", error_code: "rate_limited", checkpoint: { portal_challenge_strikes: 2 } }];
+  const chain = { select: () => chain, eq: () => chain, order: () => chain, limit: () => chain, then: (resolve) => resolve({ data: rows, error: null }) };
+  assert.equal(await loadChallengeStreak({ from: () => chain }, job), 2);
+  assert.equal(await loadChallengeStreak({ from: () => { throw new Error("down"); } }, { ...job, checkpoint: { portal_challenge_strikes: 1 } }), 1, "unreadable history keeps this job's own count");
+});
+
+test("a challenge on the first record page records which check tripped, the bare page, title, status, frames and replica, and escalates the cooldown", async () => {
+  const cfFrame = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/0/abcDEF0123456789xyzQ/0x4AAAAAAAabcdefghijkl/auto/normal?token=tok-secret";
+  const run = recordFlowPage({
+    title: (url) => (/CapDetail/.test(url) ? "Just a moment..." : "My Records"),
+    status: 403,
+    env: { RAILWAY_REPLICA_ID: "replica-7" },
+    challengeStrikes: 1,
+  });
+  const transport = await run.transport;
+  const err = await transport.focusRecord(CF_RECORD).catch((e) => e);
+  assert.equal(err.code, "rate_limited");
+  assert.equal(err.retryAfterSeconds, 14400, "the second challenge in a row waits 4 h");
+  assert.equal(err.challenge.check, "title");
+  assert.equal(err.challenge.matched, "just a moment");
+  assert.equal(err.challenge.url, "https://aca-prod.accela.com/ARLINGTONCO/Cap/CapDetail.aspx", "no query string");
+  assert.equal(err.challenge.title, "Just a moment...");
+  assert.equal(err.challenge.http_status, 403);
+  assert.equal(err.challenge.replica, "replica-7");
+  assert.equal(err.challenge.strike, 2);
+  assert.equal(err.challenge.cooldown_seconds, 14400);
+  assert.match(err.message, /^Cloudflare rate limited the portal session \(title check on https:\/\/aca-prod\.accela\.com\/ARLINGTONCO\/Cap\/CapDetail\.aspx; next try in 4 h\)$/);
+  assert.ok(run.state.logs.some((e) => e.code === "portal_challenge" && e.check === "title"));
+  const again = await transport.focusRecord(CF_RECORD_2).catch((e) => e);
+  assert.equal(again, err, "the held session sends nothing more");
+
+  const framed = recordFlowPage({ frames: (url) => (/CapDetail/.test(url) ? [cfFrame] : []) });
+  const frameErr = await (await framed.transport).focusRecord(CF_RECORD).catch((e) => e);
+  assert.equal(frameErr.challenge.check, "frame");
+  assert.equal(frameErr.retryAfterSeconds, 7200, "a first challenge waits 2 h");
+  assert.equal(frameErr.challenge.frames.length, 1);
+  assert.match(frameErr.challenge.frames[0], /^https:\/\/challenges\.cloudflare\.com\/cdn-cgi\/challenge-platform\//);
+  assert.equal(frameErr.challenge.replica, null);
+
+  const text = JSON.stringify([err.message, err.challenge, frameErr.challenge, run.state.logs, framed.state.logs]);
+  assert.equal(/tok-secret|token=|pw-secret|acct-user|abcDEF0123456789xyzQ|0x4AAAAAAAabcdefghijkl|capID1/.test(text), false, "no query, token, challenge id or credential is recorded");
+
+  const titled = await recordFlowPage({ title: (url) => (/Dashboard/.test(url) ? "Attention Required! | Cloudflare" : "x") }).transport.then(() => null, (e) => e);
+  assert.equal(titled.code, "rate_limited", "a challenge right after login still stops the run");
+  assert.equal(titled.challenge.check, "title");
+  assert.equal(titled.challenge.matched, "attention required");
+  assert.equal(titled.challenge.url, "https://aca-prod.accela.com/ARLINGTONCO/Dashboard.aspx");
+});
+
+test("the first record opens from its My Records link after a 2-4 s pause; later records use the direct URL; the URL is the fallback", async () => {
+  const { capUrl } = require("../permit-sync/adapters/arlington-accela/live-transport");
+  const run = recordFlowPage({ random: () => 0.5 });
+  const transport = await run.transport;
+  await transport.focusRecord(CF_RECORD);
+  assert.deepEqual(run.state.clicks, ["B2201029"], "the record number link on the list was clicked");
+  assert.equal(run.state.gotos.some((u) => /CapDetail/.test(u)), false, "the record URL was not opened directly");
+  assert.ok(/MyRecordsCap\.aspx/.test(run.state.gotos[run.state.gotos.length - 1]), "My Records was listed first");
+  assert.deepEqual(run.state.waits.filter((ms) => ms >= 2000), [3000], "one reading pause before the click");
+
+  await transport.focusRecord(CF_RECORD_2);
+  assert.equal(run.state.gotos[run.state.gotos.length - 1], capUrl(CF_RECORD_2.portal_record_id), "a later record keeps the direct URL");
+  assert.deepEqual(run.state.clicks, ["B2201029"]);
+
+  const jitter = [0, 0.9999999].map(async (r) => {
+    const one = recordFlowPage({ random: () => r });
+    await (await one.transport).focusRecord(CF_RECORD);
+    return one.state.waits.filter((ms) => ms >= 1000);
+  });
+  assert.deepEqual(await Promise.all(jitter), [[2000], [4000]], "the pause stays within 2-4 s");
+
+  const noLink = recordFlowPage({ linkFound: false });
+  await (await noLink.transport).focusRecord(CF_RECORD);
+  assert.equal(noLink.state.clicks.length, 0);
+  assert.equal(noLink.state.gotos[noLink.state.gotos.length - 1], capUrl(CF_RECORD.portal_record_id), "the direct URL is the fallback");
+  assert.equal(noLink.state.waits.some((ms) => ms >= 2000), false, "no pause without a link to click");
+  assert.ok(noLink.state.logs.some((e) => e.code === "record_list_fallback"));
+});
+
+test("openArlington hands the challenge streak of this credential's recent jobs to the transport", async () => {
+  process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY = process.env.PORTAL_CREDENTIALS_ENCRYPTION_KEY || Buffer.alloc(32, 7).toString("base64");
+  const enc = require("../app/services/portal-credentials/portal-credentials-crypto").encryptPortalPassword("secret");
+  const jobs = [{ id: "j-old", status: "failed", error_code: "rate_limited", checkpoint: { portal_challenge_strikes: 2, portal_cooldown_until: new Date(Date.now() - 1000).toISOString() } }];
+  const supabase = {
+    from(table) {
+      const chain = {
+        select() { return chain; }, eq() { return chain; }, is() { return chain; }, in() { return chain; }, order() { return chain; }, limit() { return chain; }, range() { return chain; },
+        then(resolve) { resolve({ data: table === "permit_sync_jobs" ? jobs : [], error: null }); },
+        async single() {
+          if (table === "portal_credentials") return { data: { portal_username: "acct", portal_password: enc, login_url: "https://aca-prod.accela.com/ARLINGTONCO/Login.aspx" }, error: null };
+          return { data: { settings: {} }, error: null };
+        },
+      };
+      return chain;
+    },
+  };
+  let seen = null;
+  const open = worker.buildOpenAdapter({
+    supabase,
+    env: { PERMIT_SYNC_MODE: "deep" },
+    launchContext: async () => { throw new Error("browser should be created by the transport"); },
+    createArlingtonTransport: async (args) => { seen = args; return { close: async () => {}, async listRecords() { return { rows: [], total: 0, pageSize: 10 }; }, async readPermit() { return {}; } }; },
+    lock: async () => {},
+  });
+  const session = await open({ id: "j-new", adapter_key: "arlington-accela", credential_id: "c1", checkpoint: {}, trigger: "manual", options: { only_portal_record_ids: ["x"] } });
+  assert.equal(seen.challengeStrikes, 2);
+  await session.close();
+});

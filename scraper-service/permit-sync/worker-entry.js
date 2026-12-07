@@ -474,7 +474,7 @@ function buildOpenAdapter({
    */
   async function openArlington({ job, username, password, loginUrl, downstream }) {
     const { arlingtonLoginUrl } = require("./adapters/arlington-accela/live-transport");
-    const { cooldownRemaining, loadPriorCheckpoint, loadLatestCooldown, discoveryPlan, loadKnownPermitIds } = require("./adapters/arlington-accela/resume");
+    const { cooldownRemaining, loadPriorCheckpoint, loadLatestCooldown, loadChallengeStreak, discoveryPlan, loadKnownPermitIds } = require("./adapters/arlington-accela/resume");
     const prior = await loadPriorCheckpoint(supabase, job.credential_id);
     const recorded = await loadLatestCooldown(supabase, job.credential_id);
     const waitMs = Math.max(cooldownRemaining(job && job.checkpoint), cooldownRemaining(prior), cooldownRemaining(recorded));
@@ -487,8 +487,10 @@ function buildOpenAdapter({
     const catalog = plan.discover ? null : prior;
     const baseline = plan.discover ? { checkpoint: prior, knownIds: () => loadKnownPermitIds(supabase, job.credential_id, job.adapter_key) } : null;
     log({ code: "arlington_discovery_plan", step: plan.reason, state: plan.discover ? "list" : "reuse" });
+    const challengeStrikes = await loadChallengeStreak(supabase, job);
+    if (challengeStrikes > 0) log({ code: "arlington_challenge_streak", strikes: challengeStrikes });
     const make = createArlingtonTransport || require("./adapters/arlington-accela/live-transport").createArlingtonLiveTransport;
-    const transport = await make({ launchContext, username, password, loginUrl: arlingtonLoginUrl(loginUrl), env, log });
+    const transport = await make({ launchContext, username, password, loginUrl: arlingtonLoginUrl(loginUrl), env, log, challengeStrikes });
     try {
       const { createArlingtonFileCapture } = require("./adapters/arlington-accela/capture");
       const { supabaseDeepRepo, supabaseDeepStorage } = require("./deep/repo");
