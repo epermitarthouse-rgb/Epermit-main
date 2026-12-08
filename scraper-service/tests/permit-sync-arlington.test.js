@@ -2246,3 +2246,130 @@ test("openArlington hands the challenge streak of this credential's recent jobs 
   assert.equal(seen.challengeStrikes, 2);
   await session.close();
 });
+
+test("Arlington proxy and realistic context: unset env vars leave context options identical to before", async () => {
+  const seen = [];
+  const logs = [];
+  const fakeBrowser = () => ({
+    version: () => "136.0.7103.25",
+    newContext: async (opts) => { seen.push(opts); return { close: async () => {} }; },
+    close: async () => {},
+  });
+  const launched = await worker.launchChromiumContext({
+    acceptDownloads: true,
+    adapterKey: "arlington-accela",
+    env: {},
+    log: (e) => logs.push(e),
+    launchBrowser: async () => fakeBrowser(),
+  });
+  await launched.close();
+  assert.deepEqual(seen, [{ acceptDownloads: true }], "no proxy, no userAgent, no locale/timezone/viewport");
+  assert.equal(logs.length, 0, "no diagnostic log when unset");
+});
+
+test("Arlington proxy env var passes parsed server, username and password and redacts credentials in logs and errors", async () => {
+  const seen = [];
+  const logs = [];
+  const fakeBrowser = () => ({
+    version: () => "136.0.7103.25",
+    newContext: async (opts) => { seen.push(opts); return { close: async () => {} }; },
+    close: async () => {},
+  });
+  const launched = await worker.launchChromiumContext({
+    acceptDownloads: true,
+    adapterKey: "arlington-accela",
+    env: { PERMIT_SYNC_ARLINGTON_PROXY_URL: "http://proxyuser:super-secret-pass@us-res.example.com:8080" },
+    log: (e) => logs.push(e),
+    launchBrowser: async () => fakeBrowser(),
+  });
+  await launched.close();
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].proxy, {
+    server: "http://us-res.example.com:8080",
+    username: "proxyuser",
+    password: "super-secret-pass",
+  });
+  assert.equal(seen[0].locale, "en-US");
+  assert.equal(seen[0].timezoneId, "America/New_York");
+  assert.deepEqual(seen[0].viewport, { width: 1366, height: 768 });
+  assert.match(seen[0].userAgent, /Chrome\/136\.0\.0\.0/);
+  assert.equal(/HeadlessChrome/i.test(seen[0].userAgent), false);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].code, "arlington_context");
+  assert.equal(logs[0].step, "proxy=us-res.example.com:8080");
+  const serialized = JSON.stringify(logs);
+  assert.equal(/super-secret-pass|proxyuser/.test(serialized), false, "credentials never appear in logs");
+
+  const socks = [];
+  const launchedSocks = await worker.launchChromiumContext({
+    acceptDownloads: false,
+    adapterKey: "arlington-accela",
+    env: { PERMIT_SYNC_ARLINGTON_PROXY_URL: "socks5://u1:p2@isp.example.net:1080" },
+    launchBrowser: async () => ({
+      version: () => "134.0.1.2",
+      newContext: async (opts) => { socks.push(opts); return { close: async () => {} }; },
+      close: async () => {},
+    }),
+  });
+  await launchedSocks.close();
+  assert.deepEqual(socks[0].proxy, { server: "socks5://isp.example.net:1080", username: "u1", password: "p2" });
+
+  let closedOnErr = false;
+  const badErr = await worker.launchChromiumContext({
+    adapterKey: "arlington-accela",
+    env: { PERMIT_SYNC_ARLINGTON_PROXY_URL: "ftp://baduser:badpass@host:21" },
+    launchBrowser: async () => ({
+      version: () => "136.0.0.0",
+      newContext: async () => ({ close: async () => {} }),
+      close: async () => { closedOnErr = true; },
+    }),
+  }).catch((e) => e);
+  assert.ok(badErr instanceof Error);
+  assert.equal(closedOnErr, true, "browser is closed if proxy parsing fails");
+  assert.equal(/baduser|badpass/.test(badErr.message), false, "invalid proxy error never leaks credentials");
+});
+
+test("Arlington realistic context flag sets locale, timezone and non-headless UA only for Arlington; non-Arlington adapters stay unchanged", async () => {
+  const env = {
+    PERMIT_SYNC_ARLINGTON_PROXY_URL: "http://user:pass@us-res.example.com:8080",
+    PERMIT_SYNC_ARLINGTON_REALISTIC_CONTEXT: "1",
+  };
+  const fakeBrowser = (sink) => ({
+    version: () => "135.0.7000.1",
+    newContext: async (opts) => { sink.push(opts); return { close: async () => {} }; },
+    close: async () => {},
+  });
+
+  const arlRealisticOnly = [];
+  const arlLogs = [];
+  const l1 = await worker.launchChromiumContext({
+    acceptDownloads: true,
+    adapterKey: "arlington-accela",
+    env: { PERMIT_SYNC_ARLINGTON_REALISTIC_CONTEXT: "1" },
+    log: (e) => arlLogs.push(e),
+    launchBrowser: async () => fakeBrowser(arlRealisticOnly),
+  });
+  await l1.close();
+  assert.equal(arlRealisticOnly[0].proxy, undefined);
+  assert.equal(arlRealisticOnly[0].locale, "en-US");
+  assert.equal(arlRealisticOnly[0].timezoneId, "America/New_York");
+  assert.deepEqual(arlRealisticOnly[0].viewport, { width: 1366, height: 768 });
+  assert.match(arlRealisticOnly[0].userAgent, /Chrome\/135\.0\.0\.0/);
+  assert.equal(/HeadlessChrome/i.test(arlRealisticOnly[0].userAgent), false);
+  assert.equal(arlLogs[0].step, "direct");
+
+  for (const other of [null, "dc-projectdox", "montgomery-projectdox", "pgc-projectdox"]) {
+    const otherSeen = [];
+    const otherLogs = [];
+    const l = await worker.launchChromiumContext({
+      acceptDownloads: true,
+      adapterKey: other,
+      env,
+      log: (e) => otherLogs.push(e),
+      launchBrowser: async () => fakeBrowser(otherSeen),
+    });
+    await l.close();
+    assert.deepEqual(otherSeen, [{ acceptDownloads: true }], `${other || "default"} gets no proxy and no context change`);
+    assert.equal(otherLogs.length, 0);
+  }
+});

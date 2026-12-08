@@ -490,7 +490,8 @@ function buildOpenAdapter({
     const challengeStrikes = await loadChallengeStreak(supabase, job);
     if (challengeStrikes > 0) log({ code: "arlington_challenge_streak", strikes: challengeStrikes });
     const make = createArlingtonTransport || require("./adapters/arlington-accela/live-transport").createArlingtonLiveTransport;
-    const transport = await make({ launchContext, username, password, loginUrl: arlingtonLoginUrl(loginUrl), env, log, challengeStrikes });
+    const arlingtonLaunchContext = () => launchContext({ adapterKey: ARLINGTON_KEY });
+    const transport = await make({ launchContext: arlingtonLaunchContext, username, password, loginUrl: arlingtonLoginUrl(loginUrl), env, log, challengeStrikes });
     try {
       const { createArlingtonFileCapture } = require("./adapters/arlington-accela/capture");
       const { supabaseDeepRepo, supabaseDeepStorage } = require("./deep/repo");
@@ -539,17 +540,35 @@ function pgcLoginUrl(raw) {
 }
 
 /** Deep mode accepts downloads: the manual file and report exports save through Playwright downloads. */
-async function launchChromiumContext({ acceptDownloads = false } = {}) {
-  const { launchChromiumForScraper } = require("../shared/playwright-launch-for-scraper.js");
-  const browser = await launchChromiumForScraper({ label: "permit-sync-worker", route: "worker", file: "permit-sync/worker-entry.js" });
-  const context = await browser.newContext({ acceptDownloads });
-  return {
-    context,
-    close: async () => {
-      await context.close().catch(() => {});
-      await browser.close().catch(() => {});
-    },
-  };
+async function launchChromiumContext({ acceptDownloads = false, adapterKey = null, env = process.env, log = () => {}, launchBrowser = null } = {}) {
+  const launch = launchBrowser || (() => {
+    const { launchChromiumForScraper } = require("../shared/playwright-launch-for-scraper.js");
+    return launchChromiumForScraper({ label: "permit-sync-worker", route: "worker", file: "permit-sync/worker-entry.js" });
+  });
+  const browser = await launch();
+  try {
+    let contextOptions = { acceptDownloads };
+    if (adapterKey === ARLINGTON_KEY) {
+      const { arlingtonContextOptions } = require("./adapters/arlington-accela/context");
+      const extra = arlingtonContextOptions({
+        env,
+        browserVersion: typeof browser.version === "function" ? browser.version() : "",
+        log,
+      });
+      contextOptions = { ...contextOptions, ...extra };
+    }
+    const context = await browser.newContext(contextOptions);
+    return {
+      context,
+      close: async () => {
+        await context.close().catch(() => {});
+        await browser.close().catch(() => {});
+      },
+    };
+  } catch (err) {
+    await browser.close().catch(() => {});
+    throw err;
+  }
 }
 
 async function main(env = process.env) {
@@ -626,6 +645,7 @@ async function main(env = process.env) {
   state.tick({ status: "idle" });
   await beat();
 
+  const transportLog = (e) => log("info", "transport", { code: e && e.code, step: e && e.step, state: e && e.state, at: e && e.at, blocked: e && e.blocked });
   try {
     await runLoop({
       rpc,
@@ -636,10 +656,10 @@ async function main(env = process.env) {
       openAdapter: buildOpenAdapter({
         supabase,
         env,
-        launchContext: () => launchChromiumContext({ acceptDownloads: deep }),
+        launchContext: (opts = {}) => launchChromiumContext({ acceptDownloads: deep, env, log: transportLog, ...opts }),
         pipeline,
         scope,
-        log: (e) => log("info", "transport", { code: e && e.code, step: e && e.step, state: e && e.state, at: e && e.at, blocked: e && e.blocked }),
+        log: transportLog,
       }),
       workerId,
       signal: controller.signal,
@@ -681,4 +701,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { installProcessGuard, describeFatal, ADAPTERS, montgomeryLoginUrl, pgcLoginUrl, startupCheck, syncMode, workerScope, scopeForAdapter, serviceKeyFormat, buildOpenAdapter, deferWhileManualScrape, createLogger, createWorkerState, startHealthServer, intEnv, workerIdentity, buildVersion, main };
+module.exports = { installProcessGuard, describeFatal, ADAPTERS, montgomeryLoginUrl, pgcLoginUrl, startupCheck, syncMode, workerScope, scopeForAdapter, serviceKeyFormat, buildOpenAdapter, launchChromiumContext, deferWhileManualScrape, createLogger, createWorkerState, startHealthServer, intEnv, workerIdentity, buildVersion, main };
