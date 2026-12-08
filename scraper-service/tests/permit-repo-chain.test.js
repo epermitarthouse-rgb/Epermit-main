@@ -16,7 +16,7 @@ const { replay, MIGRATIONS_DIR } = require("./helpers/replay-migrations");
 const fx = require("./helpers/permit-repo-fixtures");
 
 const NEW_MIGRATION = "20261111100000_central_permit_repository.sql";
-const NEW_MIGRATIONS = [NEW_MIGRATION, "20261111100100_permit_sync_queue.sql", "20261111100200_central_permits_ui.sql", "20261111120000_permit_deep_capture.sql", "20261112100000_permit_capture_retry.sql", "20261113100000_permit_sync_orchestration.sql", "20261117100000_permit_pipeline_linking.sql", "20261117120000_permit_sync_monitor_comment_pipeline.sql", "20261117130000_permit_default_access.sql", "20261118140000_permit_sync_schedule_readback.sql", "20261118150000_central_comment_processing.sql", "20261123100000_permit_sync_montgomery_scheduling.sql"];
+const NEW_MIGRATIONS = [NEW_MIGRATION, "20261111100100_permit_sync_queue.sql", "20261111100200_central_permits_ui.sql", "20261111120000_permit_deep_capture.sql", "20261112100000_permit_capture_retry.sql", "20261113100000_permit_sync_orchestration.sql", "20261117100000_permit_pipeline_linking.sql", "20261117120000_permit_sync_monitor_comment_pipeline.sql", "20261117130000_permit_default_access.sql", "20261118140000_permit_sync_schedule_readback.sql", "20261118150000_central_comment_processing.sql", "20261123100000_permit_sync_montgomery_scheduling.sql", "20261203091000_permit_sync_progress_arlington_record_id.sql", "20261203180000_permit_sync_keep_complete_sections.sql", "20261203194500_permit_sync_keep_complete_snapshots.sql", "20261208070000_permit_sync_arlington_refresh_ids.sql"];
 const ORCH = "20261113100000_permit_sync_orchestration.sql";
 const LINKING = "20261117100000_permit_pipeline_linking.sql";
 const MONITOR = "20261117120000_permit_sync_monitor_comment_pipeline.sql";
