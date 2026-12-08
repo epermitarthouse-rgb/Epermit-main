@@ -9,7 +9,7 @@
 
 const {
   parseMyRecords, parseRecordHeader, parseInfoFields, parseProjectInformation, parseProcessingStatus, parseReviewComments,
-  parseEplanDocuments, parseReviewHistory, fillCycleDates, COMMENT_ID, parseAccelaAttachments, parseRelatedRecords, relatedRecordsConfirmedEmpty, projectInfoFromRelatedDump, parseInspections, inspectionExpected, eplanPageState,
+  parseEplanDocuments, parseReviewHistory, fillCycleDates, COMMENT_ID, parseAccelaAttachments, parseRelatedRecords, relatedRecordsConfirmedEmpty, projectInfoFromRelatedDump, parseInspections, inspectionExpected, inspectionsComplete, eplanPageState,
 } = require("./parse");
 const { parsePortalRecordId } = require("./normalize");
 const { decideRequest } = require("./guard");
@@ -275,11 +275,65 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     return err;
   }
 
+  const challengeWaitMs = readMs(env, "PERMIT_SYNC_ARLINGTON_CHALLENGE_WAIT_MS", 20000);
+  const challengePollMs = readMs(env, "PERMIT_SYNC_ARLINGTON_CHALLENGE_POLL_MS", 2000);
+
+  async function inspectChallenge({ includeFrames = true } = {}) {
+    const title = await page.title().catch(() => "");
+    const matched = challengeMatch(title);
+    // Hard block pages ("Attention Required! | Cloudflare", "Sorry, you have been blocked", etc.) never auto-solve.
+    if (matched && matched !== "just a moment") {
+      return { check: "title", matched, soft: false };
+    }
+    if (CHALLENGE_URL.test(page.url())) {
+      return { check: "url", matched: matched || null, soft: true };
+    }
+    if (includeFrames) {
+      for (const frame of page.frames()) {
+        let furl = "";
+        try { furl = frame.url(); } catch (_) { furl = ""; }
+        if (CHALLENGE_URL.test(furl)) {
+          return { check: "frame", matched: matched || null, soft: true };
+        }
+      }
+    }
+    if (matched === "just a moment") {
+      return { check: "title", matched, soft: true };
+    }
+    return null;
+  }
+
+  /**
+   * Waits up to ~20 s (polling every 2 s, without reloading) for a Cloudflare JS/managed challenge
+   * ("Just a moment...") to auto-solve and set cf_clearance. Hard block pages abort immediately.
+   */
+  async function resolveChallenge({ includeFrames = true } = {}) {
+    let hit = await inspectChallenge({ includeFrames });
+    if (!hit) return null;
+    if (!hit.soft || challengeWaitMs <= 0) {
+      return holdLimit(hit.check, { matched: hit.matched });
+    }
+    const pollMs = Math.max(100, Math.min(challengePollMs, challengeWaitMs));
+    const maxPolls = Math.max(1, Math.ceil(challengeWaitMs / pollMs));
+    log({ code: "portal_challenge_wait", check: hit.check, matched: hit.matched, max_wait_ms: challengeWaitMs });
+    for (let poll = 1; poll <= maxPolls; poll += 1) {
+      if (pace.held()) return pace.held();
+      await page.waitForTimeout(pollMs);
+      hit = await inspectChallenge({ includeFrames });
+      if (!hit) {
+        log({ code: "portal_challenge_resolved", polls: poll, waited_ms: poll * pollMs });
+        return null;
+      }
+      if (!hit.soft) {
+        return holdLimit(hit.check, { matched: hit.matched });
+      }
+    }
+    return holdLimit(hit.check, { matched: hit.matched });
+  }
+
   /** A challenge address, then a challenge title, on the page itself (the login page checks both). */
   async function pageChallenge() {
-    if (CHALLENGE_URL.test(page.url())) return holdLimit("url");
-    const matched = challengeMatch(await page.title().catch(() => ""));
-    return matched ? holdLimit("title", { matched }) : null;
+    return resolveChallenge({ includeFrames: false });
   }
 
   async function bodyChallenge(body, source) {
@@ -289,16 +343,16 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
 
   async function assertSession({ allowLogin = false } = {}) {
     if (pace.held()) throw pace.held();
-    const contexts = [page, ...page.frames()];
-    for (const ctx of contexts) {
+    const checkPageUrl = () => {
       let url = "";
-      try { url = ctx.url(); } catch (_) { url = ""; }
-      if (ctx === page && !allowLogin && /Login\.aspx/i.test(url)) throw new SessionEndedError("Accela session ended");
-      if (ctx === page && /Error\.aspx/i.test(url)) throw new PortalChangedError("Accela opened an error page");
-      if (CHALLENGE_URL.test(url)) throw await holdLimit(ctx === page ? "url" : "frame");
-    }
-    const matched = challengeMatch(await page.title().catch(() => ""));
-    if (matched) throw await holdLimit("title", { matched });
+      try { url = page.url(); } catch (_) { url = ""; }
+      if (!allowLogin && /Login\.aspx/i.test(url)) throw new SessionEndedError("Accela session ended");
+      if (/Error\.aspx/i.test(url)) throw new PortalChangedError("Accela opened an error page");
+    };
+    checkPageUrl();
+    const hold = await resolveChallenge({ includeFrames: true });
+    if (hold) throw hold;
+    checkPageUrl();
   }
 
   async function paced(action, { allowLogin = false } = {}) {
@@ -733,7 +787,17 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         return visible(table) && /Record Number/i.test(text) && text.length < 40000;
       });
       tables.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
-      return tables[0] ? tables[0].outerHTML : "";
+      if (tables[0]) return tables[0].outerHTML;
+      // Blank Related Records panel: a visible non-link heading with an empty section body.
+      const sectionHeading = [...document.querySelectorAll("h1, h2, h3, h4, span, div, td, legend")].find((el) => (
+        norm(el) === "Related Records" && visible(el) && !el.closest("a, nav, [role='menu'], [role='menubar']")
+      ));
+      if (sectionHeading) {
+        const box = sectionHeading.parentElement;
+        const boxText = box ? norm(box) : "";
+        if (box && boxText.length <= 200 && !/Loading\.\.\./i.test(boxText)) return box.innerHTML;
+      }
+      return "";
     }).catch(() => "");
     return html || "";
   }
@@ -826,11 +890,17 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         .map((el) => el.getAttribute("name"))
         .sort()
         .join(",");
+      const req = document.querySelector("#RequiredDocuments");
+      const reqVisible = Boolean(req && req.offsetParent !== null && req.getClientRects().length > 0);
+      const docset = document.querySelector("#docset");
+      const docsetHidden = !docset || docset.offsetParent === null;
       const supportingRows = [...document.querySelectorAll("#RequiredDocuments tbody tr")].some((row) => row.offsetParent !== null && row.querySelector("input.filedelete"));
-      const settled = /does not have approved plan sets|have been uploaded for this project|no documents/i.test(text) || supportingRows;
-      if (/Loading\.\.\./.test(text) && !ids) return false;
+      const settled = /does not have approved plan sets|have been uploaded for this project|no documents|no data available in table/i.test(text)
+        || supportingRows
+        || (reqVisible && docsetHidden);
+      if (/Loading\.\.\./.test(text) && !ids && !reqVisible) return false;
       if (!before) return Boolean(ids) || settled;
-      return ids !== before || (settled && !ids);
+      return ids !== before || (settled && !ids) || (reqVisible && docsetHidden);
     }, prior, { timeout: 15000 }).catch(() => null);
   }
 
@@ -912,6 +982,56 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     }), sentence).catch(() => false);
   }
 
+  async function supportingGridState(frame) {
+    return frame.evaluate(() => {
+      const shown = (el) => Boolean(el && el.offsetParent !== null && el.getClientRects().length > 0);
+      const req = document.querySelector("#RequiredDocuments");
+      const docset = document.querySelector("#docset");
+      const requiredVisible = shown(req);
+      const docsetHidden = !docset || !shown(docset);
+      const reqText = req ? String(req.innerText || "").replace(/\s+/g, " ").trim() : "";
+      const emptyMessage = (requiredVisible && /no data available|no supporting documents|no records|no documents/i.test(reqText))
+        || [...document.querySelectorAll("td, div, span, p, li")].some((el) => shown(el) && /no supporting documents/i.test((el.textContent || "").replace(/\s+/g, " ").trim()));
+      const radioChecked = [...document.querySelectorAll("input[type='radio'], [role='radio'], [role='tab'], li.active a, a.active")].some((node) => {
+        const active = node.checked === true || node.getAttribute("aria-checked") === "true" || node.getAttribute("aria-selected") === "true" || /\bactive\b/i.test(node.className || "");
+        if (!active) return false;
+        const label = (node.labels && node.labels[0] && node.labels[0].textContent) || node.textContent || node.getAttribute("aria-label") || node.value || "";
+        return /supporting/i.test(String(label));
+      });
+      return { requiredVisible, docsetHidden, emptyMessage, radioChecked };
+    }).catch(() => ({ requiredVisible: false, docsetHidden: false, emptyMessage: false, radioChecked: false }));
+  }
+
+  async function nudgeSupportingControl(frame) {
+    for (const candidate of [frame, ...frame.childFrames()]) {
+      const triggered = await candidate.evaluate(() => {
+        const textOf = (el) => (el.textContent || "").replace(/\s+/g, " ").trim();
+        const matches = (t) => t === "Supporting Documents" || t.startsWith("Supporting Documents (");
+        for (const label of document.querySelectorAll("label")) {
+          if (!matches(textOf(label))) continue;
+          const input = (label.htmlFor && document.getElementById(label.htmlFor)) || label.querySelector("input[type='radio'], input[type='checkbox']");
+          if (input) {
+            input.checked = true;
+            input.click();
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+            return true;
+          }
+          label.click();
+          return true;
+        }
+        for (const node of document.querySelectorAll("a, button, [role='tab'], [role='radio']")) {
+          if (!matches(textOf(node))) continue;
+          if (/queryproject/i.test(node.getAttribute("href") || "")) continue;
+          node.click();
+          return true;
+        }
+        return false;
+      }).catch(() => false);
+      if (triggered) return true;
+    }
+    return false;
+  }
+
   async function readEplanFolder(frame, label) {
     let activated = !label;
     if (label) {
@@ -920,14 +1040,29 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       activated = await clickLabel(frame, label);
       if (activated) {
         await waitForDocumentGrid(frame, before);
-        const after = await downloadIds(frame);
-        const sameGrid = after.join(",") === before.join(",");
-        const emptySentence = /supporting/i.test(label)
-          ? "No supporting documents have been uploaded for this project."
-          : "This project does not have approved plan sets.";
-        const emptyFolder = await visibleSentence(frame, emptySentence);
-        const afterDocs = parseEplanDocuments(await visibleGridHtml(frame)).map((row) => row.plandocid || row.deleteId).filter(Boolean).sort().join(",");
-        if (/supporting/i.test(label) && !emptyFolder && ((beforeDocs && beforeDocs === afterDocs) || (before.length && sameGrid))) activated = false;
+        const isSupporting = /supporting/i.test(label);
+        const checkSwitched = async () => {
+          const after = await downloadIds(frame);
+          const sameGrid = after.join(",") === before.join(",");
+          const emptySentence = isSupporting
+            ? "No supporting documents have been uploaded for this project."
+            : "This project does not have approved plan sets.";
+          const emptyFolder = await visibleSentence(frame, emptySentence);
+          const afterDocs = parseEplanDocuments(await visibleGridHtml(frame)).map((row) => row.plandocid || row.deleteId).filter(Boolean).sort().join(",");
+          if (!isSupporting) return true;
+          const sg = await supportingGridState(frame);
+          if (sg.requiredVisible || sg.emptyMessage || emptyFolder || (sg.docsetHidden && sg.radioChecked)) return true;
+          return !((beforeDocs && beforeDocs === afterDocs) || (before.length && sameGrid));
+        };
+        if (isSupporting && !(await checkSwitched())) {
+          for (let retry = 0; retry < 2; retry += 1) {
+            await page.waitForTimeout(600);
+            await nudgeSupportingControl(frame);
+            await waitForDocumentGrid(frame, before);
+            if (await checkSwitched()) break;
+          }
+          if (!(await checkSwitched())) activated = false;
+        }
       }
     }
     let html = await frame.content().catch(() => "");
@@ -948,15 +1083,45 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     return { rows: activated ? rows : [], state, activated, html };
   }
 
+  /**
+   * Finds the visible document-type filter <select> on Approved Documents.
+   * Ignores hidden selects, DataTables page-size selects (10/25/50/100/All), and upload form selects.
+   */
+  async function findDocTypeSelectIndex(frame) {
+    return frame.evaluate(() => {
+      const selects = [...document.querySelectorAll("select")];
+      const candidates = [];
+      for (let idx = 0; idx < selects.length; idx += 1) {
+        const el = selects[idx];
+        if (el.offsetParent === null || el.getClientRects().length === 0) continue;
+        const meta = `${el.id || ""} ${el.name || ""} ${el.className || ""}`;
+        if (/_length\b|pagesize|page_size|upload/i.test(meta)) continue;
+        if (el.closest(".dataTables_length")) continue;
+        const form = el.closest("form, .upload-panel, #RequiredDocuments, [id*='upload' i]");
+        if (form && form.querySelector("input[type='file']")) continue;
+        const labels = [...el.options].map((o) => String(o.textContent || "").replace(/\s+/g, " ").trim()).filter((t) => t && !/^select\b|^choose\b|^--/i.test(t));
+        if (labels.length < 2) continue;
+        if (labels.every((t) => /^(?:\d+|all|-1)$/i.test(t))) continue;
+        if (labels.every((t) => /^(?:all\s+)?(?:review\s+)?cycle\s*\d*$/i.test(t))) continue;
+        const preferred = labels.some((t) => /Plan Set and Reference Documents/i.test(t));
+        candidates.push({ idx, preferred });
+      }
+      const best = candidates.find((c) => c.preferred) || candidates[0];
+      return best ? best.idx : -1;
+    }).catch(() => -1);
+  }
+
   async function readDocumentTypes(frame, parentKey) {
-    const select = frame.locator("select").filter({ has: frame.locator("option", { hasText: "Plan Set and Reference Documents" }) }).first();
+    const idx = await findDocTypeSelectIndex(frame);
+    if (idx < 0) return null;
+    const select = frame.locator("select").nth(idx);
     const count = await select.locator("option").count().catch(() => 0);
     if (count <= 1) return null;
     const folders = [];
     let complete = true;
     for (let i = 0; i < count; i += 1) {
       const label = ((await select.locator("option").nth(i).textContent().catch(() => "")) || "").trim();
-      if (!label || /^select\b/i.test(label)) continue;
+      if (!label || /^select\b|^choose\b|^--/i.test(label)) continue;
       const value = await select.locator("option").nth(i).getAttribute("value").catch(() => null);
       const before = await downloadIds(frame);
       const selected = await select.inputValue().catch(() => "");
@@ -1158,8 +1323,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         read: true,
         rows,
         expected,
-        complete: expected === null || rows.length === expected,
-        error: expected !== null && rows.length !== expected ? "inspection pages were not all read" : null,
+        complete: inspectionsComplete(rows, expected),
+        error: !inspectionsComplete(rows, expected) ? "inspection pages were not all read" : null,
       };
     }
 
@@ -1307,8 +1472,9 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           complete = false;
           error = error || "an approved document type was not opened";
         }
-        const optionCount = typed ? 0 : await eplan.frame.locator("select option").count().catch(() => 0);
-        if (optionCount > 1) {
+        // Only flag an unhandled visible document-type <select> (ignoring hidden selects, DataTables page-size selects, and upload forms).
+        const unhandledDocSelect = typed ? -1 : (store.folderKey === "eplan:approved" ? await findDocTypeSelectIndex(eplan.frame) : -1);
+        if (unhandledDocSelect >= 0) {
           complete = false;
           error = error || "an ePlan document-type option was not opened";
         }
@@ -1387,7 +1553,16 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     if (!reviews) {
       reviews = reviewResultsRead || eplan.state === "unused"
         ? { present: false, rows: [] }
-        : { present: true, rows: [], complete: false };
+        : {
+          present: true,
+          rows: [],
+          complete: false,
+          error: eplan.state === "unavailable"
+            ? "plan review unavailable"
+            : eplan.state === "missing"
+              ? "plan review missing"
+              : undefined,
+        };
     }
 
     if (relatedProjectFields.length) {
@@ -1806,7 +1981,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       read: true,
       rows,
       expected,
-      complete: expected === null || rows.length === expected,
+      complete: inspectionsComplete(rows, expected),
       counts: rows.reduce((acc, row) => { acc[row.status] = (acc[row.status] || 0) + 1; return acc; }, {}),
     };
   }

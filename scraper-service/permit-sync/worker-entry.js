@@ -558,6 +558,10 @@ async function launchChromiumContext({ acceptDownloads = false, adapterKey = nul
       contextOptions = { ...contextOptions, ...extra };
     }
     const context = await browser.newContext(contextOptions);
+    if (adapterKey === ARLINGTON_KEY) {
+      const { applyArlingtonStealth } = require("./adapters/arlington-accela/context");
+      await applyArlingtonStealth(context);
+    }
     return {
       context,
       close: async () => {

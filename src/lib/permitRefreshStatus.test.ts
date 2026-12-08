@@ -186,5 +186,13 @@ describe('permit refresh status: item classes', () => {
   it('lists the sections a portal limits', () => {
     const limited = portalLimitedSections('dc-projectdox', evidence({ sections: [section('reviews', 'partial', { item_count: 3 }), section('files', 'partial')] }));
     assert.deepEqual([...limited], ['reviews']);
+    const arlingtonLimited = portalLimitedSections('arlington-accela', evidence({
+      sections: [
+        section('files', 'partial', { last_error: 'eplan documents were not available' }),
+        section('reviews', 'partial', { last_error: 'plan review unavailable' }),
+        section('tasks', 'partial', { last_error: 'inspection pages were not all read' }),
+      ],
+    }));
+    assert.deepEqual([...arlingtonLimited].sort(), ['files', 'reviews']);
   });
 });

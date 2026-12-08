@@ -54,6 +54,7 @@ function decideRequest(req) {
   if (host === ACCELA_HOST) {
     if (method === "GET") return allow("accela_get");
     if (method !== "POST") return deny("accela_method");
+    if (/^\/cdn-cgi\//i.test(url.pathname)) return allow("cloudflare_challenge");
     if (!/\/ARLINGTONCO(\/|$)/i.test(url.pathname)) return deny("accela_post_path");
     if (target && DENIED_EVENT.test(target)) return deny("accela_event");
     return allow("accela_post");
@@ -71,6 +72,7 @@ function decideRequest(req) {
   // Accela and ePlan load Cloudflare's challenge and beacon scripts. Aborting them makes the
   // page retry in a loop, which is what tripped the rate limit. These hosts cannot change a permit.
   if (method === "GET" && /(?:^|\.)(?:cloudflare\.com|cloudflareinsights\.com)$/i.test(host)) return allow("cloudflare_get");
+  if (method === "POST" && host === "challenges.cloudflare.com") return allow("cloudflare_challenge");
   if (method === "POST" && host === "performance.radar.cloudflare.com") return allow("cloudflare_beacon");
 
   return deny("host");

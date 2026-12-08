@@ -9,7 +9,7 @@
  */
 
 const n = require("./normalize");
-const { isProjectInfoDump, parseProjectInformation } = require("./parse");
+const { isProjectInfoDump, parseProjectInformation, inspectionsComplete } = require("./parse");
 const { discoveryFromCheckpoint } = require("./resume");
 const { PortalChangedError } = require("../../core/errors");
 
@@ -226,9 +226,11 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
           if (!projectFields.some((have) => have.label === field.label)) projectFields.push(field);
         }
       }
+      const planReviewState = part.portal && part.portal.planReview ? part.portal.planReview.state : null;
+      const eplanPortalWall = planReviewState === "unavailable" || planReviewState === "missing";
       if (projectFields.length) {
         groups.push({ title: "Project Information", fields: projectFields });
-      } else if (part.projectInfo && part.projectInfo.read === false) {
+      } else if (part.projectInfo && part.projectInfo.read === false && !eplanPortalWall) {
         infoStatus = "partial";
         infoErrors.push(part.projectInfo.error || "project information was not opened");
       }
@@ -265,7 +267,9 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
         taskError = [taskError, part.inspections.error || "inspections were not opened"].filter(Boolean).join("; ");
       } else if (part.inspections && Array.isArray(part.inspections.rows)) {
         tasks = tasks.concat(n.inspectionItems(part.inspections.rows));
-        if (part.inspections.complete === false) {
+        const expected = part.inspections.expected;
+        const rowsEnough = Number.isInteger(expected) ? inspectionsComplete(part.inspections.rows, expected) : false;
+        if (part.inspections.complete === false && !rowsEnough) {
           taskStatus = "partial";
           taskError = [taskError, part.inspections.error || "inspection pages were not all read"].filter(Boolean).join("; ");
         }
@@ -305,12 +309,14 @@ function createArlingtonAdapter({ transport, catalog = null, baseline = null }) 
       sections.reviews = { status: "absent", sourceKind: "html", confirmedEmpty: true };
     } else if (part.reviews && Array.isArray(part.reviews.rows)) {
       const items = n.reviewItems(part.reviews.rows);
+      const incomplete = part.reviews.complete === false;
       sections.reviews = {
-        status: part.reviews.complete === false ? "partial" : "ok",
+        status: incomplete ? "partial" : "ok",
         sourceKind: "html",
         tables: { permit_review_comments: items },
         expectedCounts: Number.isInteger(part.reviews.expected) ? { permit_review_comments: part.reviews.expected } : undefined,
-        confirmedEmpty: items.length === 0 && part.reviews.complete !== false,
+        error: incomplete ? (part.reviews.error || undefined) : undefined,
+        confirmedEmpty: items.length === 0 && !incomplete,
       };
     } else {
       sections.reviews = { status: "failed", sourceKind: "html", error: "review comments were not read" };

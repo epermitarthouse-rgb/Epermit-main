@@ -59,7 +59,11 @@ test("Arlington request guard allows the verified reads and refuses mutating act
   assert.equal(decideRequest({ method: "POST", url: "https://prd-ermsaccela-az.arlingtonva.us/PlanReviewIntegrated/Plan/Upload" }).allowed, false);
   assert.equal(decideRequest({ method: "GET", url: "https://performance.radar.cloudflare.com/beacon" }).allowed, true);
   assert.equal(decideRequest({ method: "POST", url: "https://performance.radar.cloudflare.com/beacon" }).allowed, true);
-  assert.equal(decideRequest({ method: "POST", url: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform" }).allowed, false);
+  assert.equal(decideRequest({ method: "GET", url: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform" }).allowed, true);
+  assert.equal(decideRequest({ method: "GET", url: "https://aca-prod.accela.com/cdn-cgi/challenge-platform/scripts/jsd/main.js" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://aca-prod.accela.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1" }).allowed, true);
+  assert.equal(decideRequest({ method: "POST", url: "https://aca-prod.accela.com/OTHERAGENCY/Cap/CapDetail.aspx" }).allowed, false);
 });
 
 test("ePlan download waits for percent 100, then reads DocumentStream once", async () => {
@@ -2247,12 +2251,25 @@ test("openArlington hands the challenge streak of this credential's recent jobs 
   await session.close();
 });
 
-test("Arlington proxy and realistic context: unset env vars leave context options identical to before", async () => {
+test("Arlington proxy and realistic context: default Arlington enables realistic context + stealth; opt-out and OS UA match platform", async () => {
+  const { arlingtonUserAgent } = require("../permit-sync/adapters/arlington-accela/context");
+  assert.match(arlingtonUserAgent("136.0.7103.25", { platform: "linux" }), /X11; Linux x86_64.*Chrome\/136\.0\.0\.0/);
+  assert.match(arlingtonUserAgent("136.0.7103.25", { platform: "darwin" }), /Macintosh; Intel Mac OS X 10_15_7.*Chrome\/136\.0\.0\.0/);
+  assert.match(arlingtonUserAgent("136.0.7103.25", { platform: "win32" }), /Windows NT 10\.0; Win64; x64.*Chrome\/136\.0\.0\.0/);
+  assert.equal(
+    arlingtonUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/136.0.0.0 Safari/537.36"),
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+  );
+
   const seen = [];
   const logs = [];
+  let stealthScripts = 0;
   const fakeBrowser = () => ({
     version: () => "136.0.7103.25",
-    newContext: async (opts) => { seen.push(opts); return { close: async () => {} }; },
+    newContext: async (opts) => {
+      seen.push(opts);
+      return { addInitScript: async () => { stealthScripts += 1; }, close: async () => {} };
+    },
     close: async () => {},
   });
   const launched = await worker.launchChromiumContext({
@@ -2263,8 +2280,34 @@ test("Arlington proxy and realistic context: unset env vars leave context option
     launchBrowser: async () => fakeBrowser(),
   });
   await launched.close();
-  assert.deepEqual(seen, [{ acceptDownloads: true }], "no proxy, no userAgent, no locale/timezone/viewport");
-  assert.equal(logs.length, 0, "no diagnostic log when unset");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].acceptDownloads, true);
+  assert.equal(seen[0].locale, "en-US");
+  assert.equal(seen[0].timezoneId, "America/New_York");
+  assert.deepEqual(seen[0].viewport, { width: 1366, height: 768 });
+  assert.match(seen[0].userAgent, /Chrome\/136\.0\.0\.0/);
+  assert.equal(/HeadlessChrome/i.test(seen[0].userAgent), false);
+  assert.equal(stealthScripts, 1, "stealth init script hides navigator.webdriver for Arlington");
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].code, "arlington_context");
+  assert.equal(logs[0].step, "direct");
+
+  const optOutSeen = [];
+  const optOutLogs = [];
+  const optOut = await worker.launchChromiumContext({
+    acceptDownloads: true,
+    adapterKey: "arlington-accela",
+    env: { PERMIT_SYNC_ARLINGTON_REALISTIC_CONTEXT: "0" },
+    log: (e) => optOutLogs.push(e),
+    launchBrowser: async () => ({
+      version: () => "136.0.7103.25",
+      newContext: async (opts) => { optOutSeen.push(opts); return { addInitScript: async () => {}, close: async () => {} }; },
+      close: async () => {},
+    }),
+  });
+  await optOut.close();
+  assert.deepEqual(optOutSeen, [{ acceptDownloads: true }], "opt-out disables realistic context");
+  assert.equal(optOutLogs.length, 0);
 });
 
 test("Arlington proxy env var passes parsed server, username and password and redacts credentials in logs and errors", async () => {
@@ -2358,18 +2401,88 @@ test("Arlington realistic context flag sets locale, timezone and non-headless UA
   assert.equal(/HeadlessChrome/i.test(arlRealisticOnly[0].userAgent), false);
   assert.equal(arlLogs[0].step, "direct");
 
-  for (const other of [null, "dc-projectdox", "montgomery-projectdox", "pgc-projectdox"]) {
+  for (const other of [null, "dc-projectdox", "montgomery-projectdox", "pgc-eplan"]) {
     const otherSeen = [];
     const otherLogs = [];
+    let otherStealth = 0;
     const l = await worker.launchChromiumContext({
       acceptDownloads: true,
       adapterKey: other,
       env,
       log: (e) => otherLogs.push(e),
-      launchBrowser: async () => fakeBrowser(otherSeen),
+      launchBrowser: async () => ({
+        version: () => "135.0.7000.1",
+        newContext: async (opts) => { otherSeen.push(opts); return { addInitScript: async () => { otherStealth += 1; }, close: async () => {} }; },
+        close: async () => {},
+      }),
     });
     await l.close();
     assert.deepEqual(otherSeen, [{ acceptDownloads: true }], `${other || "default"} gets no proxy and no context change`);
     assert.equal(otherLogs.length, 0);
+    assert.equal(otherStealth, 0, `${other || "default"} gets no Arlington stealth script`);
   }
+});
+
+test("Arlington managed JS challenge waits up to 20s and continues if solved; hard 403 block aborts immediately", async () => {
+  let titleCalls = 0;
+  const solving = recordFlowPage({
+    title: (url) => {
+      if (!/CapDetail/.test(url)) return "My Records";
+      titleCalls += 1;
+      return titleCalls <= 2 ? "Just a moment..." : "Accela Citizen Access";
+    },
+    status: 403,
+  });
+  const transport = await solving.transport;
+  await transport.focusRecord(CF_RECORD);
+  assert.ok(solving.state.logs.some((e) => e.code === "portal_challenge_wait"));
+  assert.ok(solving.state.logs.some((e) => e.code === "portal_challenge_resolved"));
+  assert.equal(solving.state.logs.some((e) => e.code === "portal_challenge"), false);
+
+  const hardBlock = recordFlowPage({
+    title: (url) => (/Dashboard/.test(url) ? "Attention Required! | Cloudflare" : "x"),
+    status: 403,
+  });
+  const err = await hardBlock.transport.then(() => null, (e) => e);
+  assert.equal(err.code, "rate_limited");
+  assert.equal(err.challenge.matched, "attention required");
+  assert.equal(hardBlock.state.waits.filter((ms) => ms === 2000).length, 0, "hard block aborts immediately without polling");
+});
+
+test("Arlington blank Related Records, inspections > Completed (N), and permanent ePlan walls", async () => {
+  assert.equal(parse.relatedRecordsConfirmedEmpty("<table><tr><th>Record Number</th><th>Record Type</th><th>Date</th></tr></table>"), true);
+  assert.equal(parse.relatedRecordsConfirmedEmpty("<div>Related Records</div><div></div>"), true);
+  assert.equal(parse.relatedRecordsConfirmedEmpty("<table><tr><td>B2201029</td><td>Building</td></tr></table>"), false);
+  assert.equal(parse.inspectionsComplete([1, 2, 3, 4, 5, 6], 5), true);
+  assert.equal(parse.inspectionsComplete([1, 2, 3, 4], 3), true);
+  assert.equal(parse.inspectionsComplete([1, 2], 5), false);
+
+  const adapter = createArlingtonAdapter({
+    transport: {
+      async readPermit() {
+        return {
+          module: "Building",
+          header: { permitNumber: "B2201016", statusRaw: "Issued", title: "Building" },
+          info: [{ label: "Work Location", value: "1000 N GLEBE RD" }],
+          related: { read: true, rows: [], confirmedEmpty: parse.relatedRecordsConfirmedEmpty("<table><tr><th>Record Number</th><th>Record Type</th><th>Date</th></tr></table>") },
+          projectInfo: { read: false, fields: [], error: "project information was not opened" },
+          workflow: { recognized: true, expanded: true, stages: [{ name: "Application Submittal", complete: true, children: [] }] },
+          inspections: { read: true, expected: 5, complete: true, rows: Array.from({ length: 6 }, (_, i) => ({ inspectionId: String(10000 + i), name: `Insp ${i}`, status: "Approved", dateRaw: "01/01/2026" })) },
+          reviewHistory: { read: false, rows: [], error: "plan review unavailable" },
+          reviews: { present: true, rows: [], complete: false, error: "plan review unavailable" },
+          files: { read: true, complete: false, documents: [], folders: [], error: "eplan documents were not available" },
+          portal: { planReview: { state: "unavailable", documents: 0 } },
+        };
+      },
+    },
+  });
+  const out = await adapter.fetchPermit({ portal_record_id: "22CAP-00000-00016|Building", permit_number: "B2201016" });
+  assert.equal(out.sections.info.status, "ok", "blank Related Records table + unavailable ePlan projectInfo does not mark info partial");
+  assert.equal(out.sections.tasks.status, "ok", "6 inspection rows vs Completed (5) is ok");
+  assert.equal(out.sections.reviews.status, "partial");
+  assert.equal(out.sections.reviews.error, "plan review unavailable");
+  assert.equal(out.sections.workflows.status, "partial");
+  assert.equal(out.sections.workflows.error, "plan review unavailable");
+  assert.equal(out.sections.files.status, "partial");
+  assert.equal(out.sections.files.error, "eplan documents were not available");
 });

@@ -26,25 +26,35 @@ function parseArlingtonProxy(raw) {
   return { proxy, redacted: u.host };
 }
 
-function arlingtonUserAgent(browserVersion) {
-  const match = /^(\d+)/.exec(String(browserVersion || "").trim());
+function arlingtonPlatformToken(platform = process.platform) {
+  if (platform === "darwin") return "Macintosh; Intel Mac OS X 10_15_7";
+  if (platform === "win32") return "Windows NT 10.0; Win64; x64";
+  return "X11; Linux x86_64";
+}
+
+function arlingtonUserAgent(browserVersion, { platform = process.platform } = {}) {
+  const raw = String(browserVersion || "").trim();
+  if (/HeadlessChrome/i.test(raw)) {
+    return raw.replace(/HeadlessChrome/gi, "Chrome");
+  }
+  const match = /^(\d+)/.exec(raw);
   const major = match ? match[1] : DEFAULT_CHROMIUM_MAJOR;
-  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  return `Mozilla/5.0 (${arlingtonPlatformToken(platform)}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
 /**
  * Arlington-only Playwright browser context options.
- * When neither PERMIT_SYNC_ARLINGTON_PROXY_URL nor PERMIT_SYNC_ARLINGTON_REALISTIC_CONTEXT=1
- * is set, returns {} so behavior is identical to the default worker context.
+ * Realistic context is enabled by default for Arlington (and can be opted out with
+ * PERMIT_SYNC_ARLINGTON_REALISTIC_CONTEXT=0 when no proxy is configured).
  */
-function arlingtonContextOptions({ env = process.env, browserVersion = "", log = () => {} } = {}) {
+function arlingtonContextOptions({ env = process.env, browserVersion = "", platform = process.platform, log = () => {} } = {}) {
   const parsed = parseArlingtonProxy(env && env.PERMIT_SYNC_ARLINGTON_PROXY_URL);
   const flag = String((env && env.PERMIT_SYNC_ARLINGTON_REALISTIC_CONTEXT) || "").trim().toLowerCase();
-  const realistic = Boolean(parsed) || flag === "1" || flag === "true";
+  const realistic = Boolean(parsed) || (flag !== "0" && flag !== "false");
   if (!parsed && !realistic) return {};
 
   const options = {
-    userAgent: arlingtonUserAgent(browserVersion),
+    userAgent: arlingtonUserAgent(browserVersion, { platform }),
     locale: "en-US",
     timezoneId: "America/New_York",
     viewport: { width: 1366, height: 768 },
@@ -59,4 +69,17 @@ function arlingtonContextOptions({ env = process.env, browserVersion = "", log =
   return options;
 }
 
-module.exports = { parseArlingtonProxy, arlingtonUserAgent, arlingtonContextOptions };
+/** Hides navigator.webdriver on Arlington browser contexts so Cloudflare JS challenges can complete. */
+async function applyArlingtonStealth(context) {
+  if (!context || typeof context.addInitScript !== "function") return;
+  await context.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, "webdriver", {
+        get: () => undefined,
+        configurable: true,
+      });
+    } catch (_) { /* ignore */ }
+  });
+}
+
+module.exports = { parseArlingtonProxy, arlingtonPlatformToken, arlingtonUserAgent, arlingtonContextOptions, applyArlingtonStealth };

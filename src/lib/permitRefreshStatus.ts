@@ -12,7 +12,7 @@
  * worker change. Arlington keeps its own logic (arlingtonRefreshStatus.ts), called unchanged.
  */
 
-import { ARLINGTON_ADAPTER_KEY, arlingtonRefreshProgress } from '@/lib/arlingtonRefreshStatus';
+import { ARLINGTON_ADAPTER_KEY, arlingtonRefreshProgress, arlingtonSectionPortalLimit } from '@/lib/arlingtonRefreshStatus';
 import type { PermitProgress } from '@/lib/permitSync';
 
 type Row = Record<string, unknown>;
@@ -140,6 +140,10 @@ export interface SectionVerdict {
 export function classifySection(adapterKey: unknown, section: string, row: Row | undefined, evidence: Pick<RefreshEvidence, 'statusRaw' | 'reviewCycle' | 'viewerErrorReportKeys'>): SectionVerdict {
   const status = str(row?.status) || 'failed';
   if (!INCOMPLETE.has(status)) return { section, cls: 'ok' };
+  if (str(adapterKey) === ARLINGTON_ADAPTER_KEY) {
+    const reason = arlingtonSectionPortalLimit(section, row);
+    return reason ? { section, cls: 'portal_limitation', reason } : { section, cls: 'outstanding' };
+  }
   if (!usesPortalLimitRules(adapterKey)) return { section, cls: 'outstanding' };
   const key = str(adapterKey);
   const error = str(row?.last_error);

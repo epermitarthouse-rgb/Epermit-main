@@ -54,6 +54,48 @@ describe('Arlington refresh outcome', () => {
     assert.equal(arlingtonRefreshProgress(null, []), null);
   });
 
+  it('classifies permanent Arlington ePlan portal walls as portal limitations instead of outstanding warnings', () => {
+    const legacy = arlingtonRefreshProgress(
+      progress({ message: 'Files, Reviews, Workflows not fully read' }),
+      [
+        { section: 'files', status: 'partial', last_error: 'eplan documents were not available' },
+        { section: 'reviews', status: 'partial', last_error: 'plan review unavailable' },
+        { section: 'workflows', status: 'partial', last_error: 'plan review unavailable' },
+      ],
+    );
+    assert.equal(legacy?.phase, 'completed_with_portal_limits');
+    assert.match(String(legacy?.message), /Not available from the portal: Plan Review is unavailable for this legacy record/);
+    assert.equal(legacy?.portal_note, null);
+
+    const noTab = arlingtonRefreshProgress(
+      progress({ message: 'Files, Reviews, Workflows not fully read' }),
+      [
+        { section: 'files', status: 'partial', last_error: 'eplan was not opened from Plan Review' },
+        { section: 'reviews', status: 'partial', last_error: 'plan review missing' },
+        { section: 'workflows', status: 'partial', last_error: 'plan review missing' },
+      ],
+    );
+    assert.equal(noTab?.phase, 'completed_with_portal_limits');
+    assert.match(String(noTab?.message), /Plan Review is not available for this record on the portal/);
+
+    const mixed = arlingtonRefreshProgress(
+      progress({ message: 'Files, Tasks not fully read' }),
+      [
+        { section: 'files', status: 'partial', last_error: 'eplan documents were not available' },
+        { section: 'tasks', status: 'partial', last_error: 'inspection pages were not all read' },
+      ],
+    );
+    assert.equal(mixed?.phase, 'completed_with_warnings');
+    assert.equal(mixed?.message, 'Processing Status, Inspections not fully read');
+    assert.match(String(mixed?.portal_note), /Plan Review is unavailable for this legacy record/);
+
+    const gateway = arlingtonRefreshProgress(
+      progress({ message: 'Files not fully read' }),
+      [{ section: 'files', status: 'partial', last_error: 'eplan_gateway_timeout' }],
+    );
+    assert.equal(gateway?.phase, 'completed_with_warnings', 'transient 504 gateway timeout stays outstanding');
+  });
+
   it('leaves other portals on the worker wording', () => {
     const dc = progress({ message: 'Reviews, Status not fully read' });
     const html = renderToStaticMarkup(createElement(PermitSyncPanel, { progress: dc }));

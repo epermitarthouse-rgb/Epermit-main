@@ -525,7 +525,13 @@ function relatedRecordsConfirmedEmpty(html) {
   if (!text || text.length > 2500) return false;
   if (/no related records|there are no related records|you have not added any related records/i.test(text)) return true;
   if (/related records[\s\S]{0,180}no records found/i.test(text)) return true;
-  return /record number/i.test(text) && /no records found/i.test(text);
+  if (/record number/i.test(text) && /no records found/i.test(text)) return true;
+  if (parseRelatedRecords(html).length > 0) return false;
+  if (/CapDetail\.aspx/i.test(String(html || "")) || /\b[A-Z]{2,8}\d{2}-\d{5}\b/.test(text)) return false;
+  // Accela's Related Records panel often renders an empty header-only table or a blank section under the heading.
+  if (/record number/i.test(text)) return true;
+  if (/^related records(?:\s+view)?$/i.test(text)) return true;
+  return false;
 }
 
 /** Related Records table. The other permit is recorded, not opened. A project-info form is not a record type. */
@@ -570,6 +576,15 @@ function projectInfoFromRelatedDump(html) {
 function inspectionExpected(html) {
   const m = /Completed\s*\((\d+)\)/i.exec(stripTags(html).replace(/\s+/g, " "));
   return m ? Number(m[1]) : null;
+}
+
+/**
+ * Completed (N) only counts completed inspections; upcoming/scheduled/cancelled inspections can make
+ * total parsed rows exceed N (e.g. 6 rows when Completed (5)).
+ */
+function inspectionsComplete(rows, expected) {
+  if (expected === null || expected === undefined) return true;
+  return Array.isArray(rows) && rows.length >= expected;
 }
 
 /**
@@ -658,5 +673,6 @@ module.exports = {
   projectInfoFromRelatedDump,
   parseInspections,
   inspectionExpected,
+  inspectionsComplete,
   eplanPageState,
 };
