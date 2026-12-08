@@ -85,6 +85,36 @@ function readMs(env, name, fallback) {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
+const MAX_ATTACHMENT_PAGES = 30;
+
+/**
+ * ASP.NET GridView reuses ctl02..ctl06 on every page of gdvAttachmentList.
+ * Page 1 keeps the original `accela:<encodedTarget>` key for compatibility with existing stored rows;
+ * pages 2+ carry `accela:p<page>:<encodedTarget>` so multi-page files never collide or download page 1's row.
+ */
+function formatAccelaPortalFileId(eventTarget, pageNo = 1) {
+  const page = Number.isInteger(pageNo) && pageNo > 1 ? pageNo : 1;
+  const encoded = encodeURIComponent(String(eventTarget || ""));
+  return page > 1 ? `accela:p${page}:${encoded}` : `accela:${encoded}`;
+}
+
+function parseAccelaPortalFileId(portalFileId) {
+  const raw = String(portalFileId || "");
+  if (!raw.startsWith("accela:")) return null;
+  const rest = raw.slice("accela:".length);
+  const paged = /^p(\d+):(.*)$/.exec(rest);
+  if (paged) {
+    return { page: Math.max(1, Number(paged[1]) || 1), eventTarget: decodeURIComponent(paged[2]) };
+  }
+  return { page: 1, eventTarget: decodeURIComponent(rest) };
+}
+
+function attachmentRowsSignature(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .map((r) => `${r.eventTarget || ""}|${r.name || ""}|${r.rawDate || ""}|${r.sizeText || ""}`)
+    .join("\n");
+}
+
 /**
  * Finds the Processing Status stage links in the live page. Runs inside the browser.
  * mode "list": one entry per visible Expand or Collapse link of a stage: { name, label, open }.
@@ -774,7 +804,10 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         const box = el.getBoundingClientRect();
         return box.width > 20 && box.height > 10;
       };
-      const heading = [...document.querySelectorAll("a, span, div, td, h2, h3, legend")].find((el) => norm(el) === "Related Records" && visible(el));
+      const inNav = (el) => Boolean(el.closest("a, nav, [role='menu'], [role='menubar'], .ACA_TabRow, .ACA_SubMenu"));
+      const heading = [...document.querySelectorAll("h1, h2, h3, h4, span, div, td, legend")].find((el) => (
+        norm(el) === "Related Records" && visible(el) && !inNav(el)
+      ));
       let root = heading ? heading.parentElement : null;
       while (root && root !== document.body) {
         const text = root.innerText || "";
@@ -788,18 +821,34 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       });
       tables.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
       if (tables[0]) return tables[0].outerHTML;
+      // Accela's Related Records panel often renders a concise "No records found." message without repeating the heading.
+      const emptyNodes = [...document.querySelectorAll("div, span, td, p, table")].filter((el) => {
+        if (!visible(el) || inNav(el)) return false;
+        const text = norm(el);
+        return text.length > 0 && text.length <= 500 && /\b(?:no records found|no related records|there are no related records)\b/i.test(text);
+      });
+      emptyNodes.sort((a, b) => norm(a).length - norm(b).length);
+      if (emptyNodes[0]) return emptyNodes[0].outerHTML;
       // Blank Related Records panel: a visible non-link heading with an empty section body.
-      const sectionHeading = [...document.querySelectorAll("h1, h2, h3, h4, span, div, td, legend")].find((el) => (
-        norm(el) === "Related Records" && visible(el) && !el.closest("a, nav, [role='menu'], [role='menubar']")
-      ));
-      if (sectionHeading) {
-        const box = sectionHeading.parentElement;
+      if (heading) {
+        const box = heading.parentElement;
         const boxText = box ? norm(box) : "";
         if (box && boxText.length <= 200 && !/Loading\.\.\./i.test(boxText)) return box.innerHTML;
       }
       return "";
     }).catch(() => "");
     return html || "";
+  }
+
+  async function waitForRelatedMarkup(timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    let html = "";
+    while (Date.now() < deadline) {
+      html = await relatedMarkup();
+      if (html) return html;
+      await page.waitForTimeout(300);
+    }
+    return html;
   }
 
   async function expandWorkflow() {
@@ -820,46 +869,78 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
   }
 
   async function openEplan() {
-    const opened = await clickNamed("Plan Review");
-    if (!opened) return { state: "missing" };
-    const deadline = Date.now() + 15000;
-    let frame = null;
-    while (Date.now() < deadline && !frame) {
-      await assertSession();
-      // Visible text only. The full page HTML includes the unused sentence in scripts and hidden markup,
-      // and treating that as a finished ePlan read deletes previously stored ePlan files.
-      const onPage = eplanPageState(await visiblePageText());
-      if (onPage === "unused" || onPage === "no_approved_sets") {
-        frame = eplanFrame();
-        if (frame) break;
-        if (Date.now() + 1500 >= deadline) return { state: onPage };
-      } else if (onPage === "unavailable" || onPage === "gateway") {
-        await page.waitForTimeout(2000);
-        const again = eplanPageState(await visiblePageText());
-        frame = eplanFrame();
-        if (frame && !eplanPageState(await frame.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => ""))) break;
-        if ((again === "unused" || again === "no_approved_sets") && !frame && Date.now() + 1500 >= deadline) return { state: again };
-        if ((again === "unavailable" || again === "gateway") && Date.now() + 1500 >= deadline) return { state: again || onPage };
-        frame = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt === 0) {
+        const opened = await clickNamed("Plan Review");
+        if (!opened) return { state: "missing" };
       } else {
-        frame = eplanFrame();
+        await page.waitForTimeout(3000);
+        const existing = eplanFrame();
+        const reclicked = await clickNamed("Plan Review");
+        if (!reclicked && existing) {
+          await existing.goto(existing.url(), { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => null);
+        }
       }
-      if (!frame) await page.waitForTimeout(500);
-    }
-    if (!frame) {
-      const onPage = eplanPageState(await visiblePageText());
-      return { state: onPage || "missing" };
-    }
-    const frameText = () => frame.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => "");
-    const state = eplanPageState(await frameText());
-    if (state === "unused") return { state };
-    if (state === "gateway" || state === "unavailable") {
-      await page.waitForTimeout(2000);
-      const again = eplanPageState(await frameText());
-      if (again) return { state: again };
+      const deadline = Date.now() + 25000;
+      let frame = null;
+      while (Date.now() < deadline && !frame) {
+        await assertSession();
+        // Visible text only. The full page HTML includes the unused sentence in scripts and hidden markup,
+        // and treating that as a finished ePlan read deletes previously stored ePlan files.
+        const onPage = eplanPageState(await visiblePageText());
+        if (onPage === "unused" || onPage === "no_approved_sets") {
+          frame = eplanFrame();
+          if (frame) break;
+          if (Date.now() + 1500 >= deadline) return { state: onPage };
+        } else if (onPage === "unavailable" || onPage === "gateway") {
+          await page.waitForTimeout(2000);
+          const again = eplanPageState(await visiblePageText());
+          frame = eplanFrame();
+          if (frame && !eplanPageState(await frame.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => ""))) break;
+          if ((again === "unused" || again === "no_approved_sets") && !frame && Date.now() + 1500 >= deadline) return { state: again };
+          if ((again === "unavailable" || again === "gateway") && Date.now() + 1500 >= deadline) {
+            if (attempt === 0) {
+              log({ code: "eplan_retry", attempt: 1, state: again || onPage });
+              frame = null;
+              break;
+            }
+            return { state: again || onPage };
+          }
+          frame = null;
+        } else {
+          frame = eplanFrame();
+        }
+        if (!frame) await page.waitForTimeout(500);
+      }
+      if (!frame) {
+        const onPage = eplanPageState(await visiblePageText());
+        if (onPage === "unused" || onPage === "no_approved_sets") return { state: onPage };
+        if (attempt === 0) {
+          log({ code: "eplan_retry", attempt: 1, state: onPage || "missing" });
+          continue;
+        }
+        return { state: onPage || "missing" };
+      }
+      // Wait briefly for the ePlan iframe DOM to settle before inspecting its text.
+      await frame.waitForFunction(() => (
+        document.readyState !== "loading" && Boolean(document.body && (document.body.innerText || "").trim().length > 0)
+      ), { timeout: 10000 }).catch(() => null);
+      const frameText = () => frame.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => "");
+      const state = eplanPageState(await frameText());
+      if (state === "unused") return { state };
+      if (state === "gateway" || state === "unavailable") {
+        await page.waitForTimeout(2000);
+        const again = eplanPageState(await frameText());
+        if (!again) return { state: "open", frame };
+        if (attempt === 0) {
+          log({ code: "eplan_retry", attempt: 1, state: again });
+          continue;
+        }
+        return { state: again };
+      }
       return { state: "open", frame };
     }
-    return { state: "open", frame };
+    return { state: "missing" };
   }
 
   async function downloadIds(frame) {
@@ -1067,7 +1148,8 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     }
     let html = await frame.content().catch(() => "");
     let rows = parseEplanDocuments(await visibleGridHtml(frame));
-    const state = eplanPageState(html);
+    const visibleText = await frame.evaluate(() => (document.body ? document.body.innerText || "" : "")).catch(() => "");
+    const state = eplanPageState(visibleText);
     for (let i = 0; i < 20; i += 1) {
       const handle = await frame.evaluateHandle(() => {
         return [...document.querySelectorAll("a")].find((a) => /^next$/i.test((a.textContent || "").trim()) && a.offsetParent !== null && !/queryproject|signout/i.test(a.getAttribute("href") || "")) || null;
@@ -1265,7 +1347,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
 
     await expandRecordInfo();
     const relatedOpen = await clickNamed("Related Records");
-    const relatedHtml = relatedOpen ? await relatedMarkup() : "";
+    const relatedHtml = relatedOpen ? await waitForRelatedMarkup() : "";
     const relatedRows = relatedHtml ? parseRelatedRecords(relatedHtml) : [];
     const related = relatedOpen && relatedHtml
       ? { read: true, rows: relatedRows, confirmedEmpty: relatedRows.length === 0 && relatedRecordsConfirmedEmpty(relatedHtml) }
@@ -1363,7 +1445,23 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         return /lnkFileName/i.test(html) || /No records found/i.test(text) || /Showing\s+\d+\s*-\s*\d+\s+of\s+\d+/i.test(text);
       }, { timeout: 15000 }).catch(() => null);
       let parsed = parseAccelaAttachments(await frame.content().catch(() => ""));
-      let rows = parsed.rows;
+      let currentPage = (await activeAttachmentPage(frame)) || 1;
+      let currentSig = attachmentRowsSignature(parsed.rows);
+      const seenPageSigs = new Set(currentSig ? [currentSig] : []);
+      const seenDocKeys = new Set();
+      const rows = [];
+      const appendAttachmentRows = (pageRows, pageNo) => {
+        let added = 0;
+        for (const row of pageRows) {
+          const key = `${pageNo}|${row.eventTarget}`;
+          if (seenDocKeys.has(key)) continue;
+          seenDocKeys.add(key);
+          rows.push({ ...row, pageNo });
+          added += 1;
+        }
+        return added;
+      };
+      appendAttachmentRows(parsed.rows, currentPage);
       const total = parsed.showing && parsed.showing.total;
       const attachmentHtml = await frame.content().catch(() => "");
       const attachmentEmpty = /No records found/i.test(attachmentHtml);
@@ -1371,15 +1469,26 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         complete = false;
         error = error || "attachment list was not ready";
       }
-      for (let n = 2; total && rows.length < total && n < 30; n += 1) {
-        const handle = await frame.evaluateHandle((pageNo) => {
-          return [...document.querySelectorAll("a")].find((a) => a.textContent.trim() === String(pageNo) && a.offsetParent !== null && /gdvAttachmentList/i.test(a.getAttribute("href") || "") && !/lnkFileName/i.test(a.getAttribute("href") || "")) || null;
-        }, n).catch(() => null);
-        if (!handle) break;
-        const clicked = await clickHandle(handle, frame);
-        if (!clicked) break;
-        parsed = parseAccelaAttachments(await frame.content().catch(() => ""));
-        rows = rows.concat(parsed.rows);
+      if (rows.length) {
+        for (let pageNo = 2; pageNo <= MAX_ATTACHMENT_PAGES; pageNo += 1) {
+          if (Number.isInteger(total) && rows.length >= total) break;
+          const handle = await findAttachmentPagerHandle(frame, pageNo, { allowNext: true });
+          if (!handle) break;
+          const clicked = await clickHandle(handle, frame);
+          if (!clicked) break;
+          const next = await waitForAttachmentPageChange(frame, {
+            beforeSig: currentSig,
+            beforePage: currentPage,
+            expectedPage: pageNo,
+          });
+          if (!next.changed || !next.parsed.rows.length) break;
+          if (seenPageSigs.has(next.sig) && next.page !== pageNo) break;
+          seenPageSigs.add(next.sig);
+          currentSig = next.sig;
+          currentPage = next.page || pageNo;
+          const added = appendAttachmentRows(next.parsed.rows, currentPage);
+          if (!added) break;
+        }
       }
       if (Number.isInteger(total) && rows.length !== total) {
         complete = false;
@@ -1390,7 +1499,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
       folders.push({ key: "accela:attachments", name: "Attachments", parent: "accela", filesCount: rows.length, downloadable: true });
       for (const row of rows) {
         documents.push({
-          portalFileId: `accela:${encodeURIComponent(row.eventTarget)}`,
+          portalFileId: formatAccelaPortalFileId(row.eventTarget, row.pageNo),
           folderKey: "accela:attachments",
           folderName: "Attachments",
           name: row.name,
@@ -1690,9 +1799,110 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
     return true;
   }
 
-  async function findAttachmentLink(frame, eventTarget, fileName) {
+  async function activeAttachmentPage(frame) {
+    return frame.evaluate(() => {
+      const pagerLinks = [...document.querySelectorAll("a")].filter((a) => {
+        const href = a.getAttribute("href") || "";
+        return a.offsetParent !== null && /gdvAttachmentList/i.test(href) && !/lnkFileName/i.test(href);
+      });
+      const pagerRow = pagerLinks[0] ? pagerLinks[0].closest("tr.aca_pagination, tr") : null;
+      if (!pagerRow) return null;
+      for (const el of pagerRow.querySelectorAll("span, td")) {
+        if (el.querySelector("a")) continue;
+        const text = (el.textContent || "").trim();
+        if (/^\d+$/.test(text)) return Number(text);
+      }
+      return null;
+    }).catch(() => null);
+  }
+
+  async function findAttachmentPagerHandle(frame, targetPage, { allowNext = true } = {}) {
+    const handle = await frame.evaluateHandle(({ wanted, allowNextFallback }) => {
+      const links = [...document.querySelectorAll("a")].filter((a) => {
+        const href = a.getAttribute("href") || "";
+        return a.offsetParent !== null
+          && /gdvAttachmentList/i.test(href)
+          && !/lnkFileName|downloadselected|delete|upload|logout|signout|queryproject/i.test(href);
+      });
+      if (!links.length) return null;
+      const numbered = links.find((a) => {
+        const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+        const href = a.getAttribute("href") || "";
+        return text === String(wanted) || new RegExp(`Page\\$${wanted}(?:\\D|$)`, "i").test(href);
+      });
+      if (numbered) return numbered;
+      if (!allowNextFallback) return null;
+      const next = links.find((a) => {
+        const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+        const href = a.getAttribute("href") || "";
+        return /^Next(?:\s|>|»|$)/i.test(text) || /Page\$Next/i.test(href);
+      });
+      if (next) return next;
+      if (wanted > 10) {
+        const dots = links.filter((a) => (a.textContent || "").trim() === "...");
+        if (dots.length) return dots[dots.length - 1];
+      }
+      return null;
+    }, { wanted: targetPage, allowNextFallback: allowNext }).catch(() => null);
+    if (!handle) return null;
+    if (!handle.asElement()) {
+      await handle.dispose().catch(() => {});
+      return null;
+    }
+    return handle;
+  }
+
+  async function waitForAttachmentPageChange(frame, { beforeSig, beforePage, expectedPage, timeoutMs = 10000 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let parsed = parseAccelaAttachments(await frame.content().catch(() => ""));
+    let sig = attachmentRowsSignature(parsed.rows);
+    let curPage = await activeAttachmentPage(frame);
+    while (Date.now() < deadline) {
+      const ready = (expectedPage && curPage === expectedPage && parsed.rows.length > 0)
+        || (sig && beforeSig && sig !== beforeSig)
+        || (curPage && beforePage && curPage !== beforePage && parsed.rows.length > 0);
+      if (ready) return { changed: true, parsed, sig, page: curPage };
+      await page.waitForTimeout(300);
+      parsed = parseAccelaAttachments(await frame.content().catch(() => ""));
+      sig = attachmentRowsSignature(parsed.rows);
+      curPage = await activeAttachmentPage(frame);
+    }
+    const changed = (expectedPage && curPage === expectedPage && parsed.rows.length > 0)
+      || (sig && beforeSig && sig !== beforeSig)
+      || (curPage && beforePage && curPage !== beforePage && parsed.rows.length > 0);
+    return { changed: Boolean(changed), parsed, sig, page: curPage };
+  }
+
+  async function navigateAttachmentPage(frame, targetPage) {
+    let curPage = (await activeAttachmentPage(frame)) || 1;
+    let curSig = attachmentRowsSignature(parseAccelaAttachments(await frame.content().catch(() => "")).rows);
+    for (let step = 0; step < 15 && curPage !== targetPage; step += 1) {
+      let handle = await findAttachmentPagerHandle(frame, targetPage, { allowNext: false });
+      if (!handle) {
+        if (targetPage < curPage) {
+          handle = await findAttachmentPagerHandle(frame, 1, { allowNext: false });
+        } else {
+          handle = await findAttachmentPagerHandle(frame, curPage + 1, { allowNext: true });
+        }
+      }
+      if (!handle) break;
+      const clicked = await clickHandle(handle, frame);
+      if (!clicked) break;
+      const moved = await waitForAttachmentPageChange(frame, {
+        beforeSig: curSig,
+        beforePage: curPage,
+        expectedPage: targetPage,
+      });
+      if (!moved.changed) break;
+      curSig = moved.sig;
+      curPage = moved.page || (targetPage < curPage ? 1 : curPage + 1);
+    }
+    return curPage;
+  }
+
+  async function findAttachmentLink(frame, eventTarget, fileName, targetPage = 1) {
     const wanted = String(fileName || "").replace(/\s+/g, " ").trim();
-    for (let pageNo = 1; pageNo <= 12; pageNo += 1) {
+    const matchOnCurrentPage = async (allowExactTarget) => {
       const handles = await frame.$$("a").catch(() => []);
       let exact = null;
       let named = null;
@@ -1707,7 +1917,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
           await handle.dispose().catch(() => {});
           continue;
         }
-        if (href.includes(eventTarget)) {
+        if (allowExactTarget && href.includes(eventTarget)) {
           exact = handle;
           continue;
         }
@@ -1726,32 +1936,34 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         if (named) await named.dispose().catch(() => {});
         return exact;
       }
-      if (named) return named;
-      const pages = await frame.$$("a").catch(() => []);
-      let nextLink = null;
-      for (const handle of pages) {
-        if (nextLink) {
-          await handle.dispose().catch(() => {});
-          continue;
-        }
-        const href = String(await handle.getAttribute("href").catch(() => "") || "");
-        const text = String(await handle.innerText().catch(() => "")).trim();
-        const pageLink = text === String(pageNo + 1) && /gdvAttachmentList/i.test(href) && !/lnkFileName/i.test(href);
-        if (!pageLink || !(await nodeIsActionable(handle, 1, 1))) {
-          await handle.dispose().catch(() => {});
-          continue;
-        }
-        nextLink = handle;
+      return named;
+    };
+
+    const desiredPage = Number.isInteger(targetPage) && targetPage > 1 ? targetPage : 1;
+    let curPage = await navigateAttachmentPage(frame, desiredPage);
+    const direct = await matchOnCurrentPage(curPage === desiredPage);
+    if (direct) return direct;
+
+    // Fallback: if files shifted pages, scan pages 1..MAX_ATTACHMENT_PAGES by filename.
+    if (curPage !== 1) curPage = await navigateAttachmentPage(frame, 1);
+    let curSig = attachmentRowsSignature(parseAccelaAttachments(await frame.content().catch(() => "")).rows);
+    for (let pageNo = 1; pageNo <= MAX_ATTACHMENT_PAGES; pageNo += 1) {
+      if (pageNo > 1) {
+        const handle = await findAttachmentPagerHandle(frame, pageNo, { allowNext: true });
+        if (!handle) return null;
+        const clicked = await clickHandle(handle, frame);
+        if (!clicked) return null;
+        const moved = await waitForAttachmentPageChange(frame, {
+          beforeSig: curSig,
+          beforePage: curPage,
+          expectedPage: pageNo,
+        });
+        if (!moved.changed) return null;
+        curSig = moved.sig;
+        curPage = moved.page || pageNo;
       }
-      if (!nextLink) return null;
-      await nextLink.click({ timeout: 8000, noWaitAfter: true }).catch(() => null);
-      await nextLink.dispose().catch(() => {});
-      const pageDeadline = Date.now() + 10000;
-      let pageReady = false;
-      while (Date.now() < pageDeadline && !pageReady) {
-        pageReady = attachmentFrameAccepted(await readAttachmentList(frame));
-        if (!pageReady) await page.waitForTimeout(400);
-      }
+      const found = await matchOnCurrentPage(curPage === desiredPage);
+      if (found) return found;
     }
     return null;
   }
@@ -1834,7 +2046,9 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
         throw lastError || new PortalChangedError("ePlan frame is not open");
       }
       if (id.startsWith("accela:")) {
-        const eventTarget = decodeURIComponent(id.slice("accela:".length));
+        const parsedId = parseAccelaPortalFileId(id);
+        const eventTarget = (parsedId && parsedId.eventTarget) || "";
+        const targetPage = (parsedId && parsedId.page) || 1;
         if (!/lnkFileName/i.test(eventTarget) || /logout|signout|queryproject|downloadselected|upload|delete/i.test(eventTarget)) {
           throw new SafetyViolationError("attachment target is not a file link");
         }
@@ -1849,7 +2063,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
             openError = "attachment list is not open";
             continue;
           }
-          linkHandle = await findAttachmentLink(frame, eventTarget, doc.file_name);
+          linkHandle = await findAttachmentLink(frame, eventTarget, doc.file_name, targetPage);
           link = linkHandle && linkHandle.asElement();
           if (!link) {
             openError = "attachment file link was not on the list";
@@ -2056,4 +2270,7 @@ async function createArlingtonLiveTransport({ launchContext, username, password,
   };
 }
 
-module.exports = { createArlingtonLiveTransport, expandProcessingStages, arlingtonLoginUrl, capUrl };
+module.exports = {
+  createArlingtonLiveTransport, expandProcessingStages, arlingtonLoginUrl, capUrl,
+  formatAccelaPortalFileId, parseAccelaPortalFileId, attachmentRowsSignature,
+};

@@ -528,6 +528,8 @@ function relatedRecordsConfirmedEmpty(html) {
   if (/record number/i.test(text) && /no records found/i.test(text)) return true;
   if (parseRelatedRecords(html).length > 0) return false;
   if (/CapDetail\.aspx/i.test(String(html || "")) || /\b[A-Z]{2,8}\d{2}-\d{5}\b/.test(text)) return false;
+  if (/^no records found\.?$/i.test(text)) return true;
+  if (text.length <= 500 && /\bno records found\.?\b/i.test(text)) return true;
   // Accela's Related Records panel often renders an empty header-only table or a blank section under the heading.
   if (/record number/i.test(text)) return true;
   if (/^related records(?:\s+view)?$/i.test(text)) return true;
@@ -641,9 +643,12 @@ function parseInspections(html) {
 }
 
 function eplanPageState(html) {
-  const text = stripTags(html);
+  const cleaned = String(html || "")
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ");
+  const text = stripTags(cleaned);
   if (/unable to complete server request/i.test(text)) return "unavailable";
-  if (/504|gateway time-?out/i.test(text)) return "gateway";
+  if (/\bgateway\s+time-?out\b|\b(?:http|error|status)\s*[:#-]?\s*504\b|\b504\s*[:\-–—]?\s*(?:gateway|error|time-?out)\b|^\s*504\s*$/i.test(text)) return "gateway";
   if (/does not use plan review/i.test(text)) return "unused";
   if (/does not have approved plan sets/i.test(text)) return "no_approved_sets";
   return null;

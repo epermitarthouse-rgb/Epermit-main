@@ -2486,3 +2486,93 @@ test("Arlington blank Related Records, inspections > Completed (N), and permanen
   assert.equal(out.sections.files.status, "partial");
   assert.equal(out.sections.files.error, "eplan documents were not available");
 });
+
+test("Arlington Bug 1: eplanPageState ignores incidental 504 numbers/scripts and matches real 504 gateway timeouts", () => {
+  assert.equal(parse.eplanPageState("<div>504 Gateway Time-out</div>"), "gateway");
+  assert.equal(parse.eplanPageState("<h1>Gateway Timeout</h1>"), "gateway");
+  assert.equal(parse.eplanPageState("<div>HTTP 504</div>"), "gateway");
+  assert.equal(parse.eplanPageState("<div>Error 504</div>"), "gateway");
+  assert.equal(parse.eplanPageState("<div>504</div>"), "gateway");
+  // Incidental 504 in document IDs, file sizes, phone numbers, addresses, or script tags must NOT trigger gateway timeout.
+  assert.equal(parse.eplanPageState("<div>File size: 504 KB — Plan Set Documents</div>"), null);
+  assert.equal(parse.eplanPageState("<div>Phone: (703) 504-1234 | Address: 504 N Glebe Rd</div>"), null);
+  assert.equal(parse.eplanPageState("<div><script>var docId = 1504882;</script><div>Plan Set Documents</div></div>"), null);
+  assert.equal(parse.eplanPageState("<div>CADD25-05041 Review Results</div>"), null);
+});
+
+test("Arlington Bug 2: multi-page Accela attachment ids keep page 1 compatible and keep pages 2-5 distinct", () => {
+  const { formatAccelaPortalFileId, parseAccelaPortalFileId, attachmentRowsSignature } = require("../permit-sync/adapters/arlington-accela/live-transport");
+  const target = "attachmentList$gdvAttachmentList$ctl02$lnkFileName";
+
+  const p1 = formatAccelaPortalFileId(target, 1);
+  assert.equal(p1, `accela:${encodeURIComponent(target)}`);
+  assert.deepEqual(parseAccelaPortalFileId(p1), { page: 1, eventTarget: target });
+
+  const p2 = formatAccelaPortalFileId(target, 2);
+  const p5 = formatAccelaPortalFileId(target, 5);
+  assert.equal(p2, `accela:p2:${encodeURIComponent(target)}`);
+  assert.equal(p5, `accela:p5:${encodeURIComponent(target)}`);
+  assert.notEqual(p1, p2);
+  assert.notEqual(p2, p5);
+  assert.deepEqual(parseAccelaPortalFileId(p2), { page: 2, eventTarget: target });
+  assert.deepEqual(parseAccelaPortalFileId(p5), { page: 5, eventTarget: target });
+  assert.equal(parseAccelaPortalFileId("eplan:12345"), null);
+
+  // 5 pages x 5 rows reusing ctl02..ctl06 normalize into 25 distinct documents.
+  const docs = [];
+  for (let page = 1; page <= 5; page += 1) {
+    for (let row = 2; row <= 6; row += 1) {
+      const ev = `attachmentList$gdvAttachmentList$ctl0${row}$lnkFileName`;
+      docs.push({
+        portalFileId: formatAccelaPortalFileId(ev, page),
+        folderKey: "accela:attachments",
+        folderName: "Attachments",
+        name: `Doc_p${page}_r${row}.pdf`,
+        rawDate: "08/18/2025",
+        dateKind: "accela",
+        sizeText: "100 KB",
+        downloadable: true,
+        kind: "Attachment",
+      });
+    }
+  }
+  const built = norm.fileItems({
+    folders: [{ key: "accela:attachments", name: "Attachments", parent: "accela", filesCount: docs.length, downloadable: true }],
+    documents: docs,
+  });
+  assert.equal(built.documents.length, 25);
+  assert.equal(new Set(built.documents.map((d) => d.key)).size, 25);
+
+  const sig1 = attachmentRowsSignature([{ eventTarget: target, name: "A.pdf", rawDate: "01/01/2026", sizeText: "10 KB" }]);
+  const sig2 = attachmentRowsSignature([{ eventTarget: target, name: "B.pdf", rawDate: "01/01/2026", sizeText: "10 KB" }]);
+  assert.notEqual(sig1, sig2);
+});
+
+test("Arlington Bug 3: Related Records 'No records found.' is confirmed empty and keeps info ok", async () => {
+  assert.equal(parse.relatedRecordsConfirmedEmpty("<div>No records found.</div>"), true);
+  assert.equal(parse.relatedRecordsConfirmedEmpty("<td><span>No records found.</span></td>"), true);
+  assert.equal(parse.relatedRecordsConfirmedEmpty("<div>CADD25-03835 No records found.</div>"), false);
+
+  const adapter = createArlingtonAdapter({
+    transport: {
+      async readPermit() {
+        return {
+          module: "Building",
+          header: { permitNumber: "CADD25-03835", statusRaw: "Issued", title: "Commercial Addition" },
+          info: [{ label: "Work Location", value: "4834 LANGSTON BLVD" }],
+          related: { read: true, rows: [], confirmedEmpty: parse.relatedRecordsConfirmedEmpty("<div>No records found.</div>") },
+          projectInfo: { read: true, fields: [{ label: "Project ID", value: "25-001" }] },
+          workflow: { recognized: true, expanded: true, stages: [{ name: "Application Submittal", complete: true, children: [] }] },
+          inspections: { read: true, expected: 0, complete: true, rows: [] },
+          reviewHistory: { read: true, rows: [] },
+          reviews: { present: false, rows: [] },
+          files: { read: true, complete: true, documents: [], folders: [], expectedDocuments: 0 },
+          portal: { planReview: { state: "open", documents: 0 } },
+        };
+      },
+    },
+  });
+  const out = await adapter.fetchPermit({ portal_record_id: "25REC-00000-00H4S|Building", permit_number: "CADD25-03835" });
+  assert.equal(out.sections.info.status, "ok");
+  assert.equal(out.sections.status.raw.navigation.sections.related_records.state, "empty");
+});
